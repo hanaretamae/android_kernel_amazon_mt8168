@@ -489,10 +489,13 @@ int KREE_InitTZ(void)
 
 	if (trace_smc) {
 		u64 tcr, sctlr, mair;
+		unsigned long sp;
 
 		asm volatile("mrs %0, tcr_el1" : "=r"(tcr));
 		asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
 		asm volatile("mrs %0, mair_el1" : "=r"(mair));
+		asm volatile("mov %0, sp" : "=r"(sp));
+		pr_info("mtee-smc: stack=%lx linear=%d\n", sp, virt_addr_valid((void *)sp));
 		pr_info("mtee-smc: initial CPU=%u\n", raw_smp_processor_id());
 		pr_info("mtee-smc: TCR=%llx SCTLR=%llx MAIR=%llx PAGE_OFFSET=%lx\n",
 			tcr, sctlr, mair, PAGE_OFFSET);
