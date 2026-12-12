@@ -767,6 +767,121 @@ static u64 *mtee_shadow_buffer(unsigned long ree_address)
 	return (u64 *)shadow;
 }
 
+/*
+ * Diagnostic: TZCMD_SYS_IRQ comes from the TEE IRQ handler, where the task
+ * stack paths above (vmap, sleeping) cannot run. Pass its VALUE parameters
+ * from a per-CPU slot in the high page (mapped at its legacy VA from task
+ * context beforehand) and its REE buffer on the IRQ stack, served at the
+ * TEE's legacy-formula page as with shadow_ree. MEM parameters are refused.
+ */
+static bool irq_shadow;
+module_param(irq_shadow, bool, 0444);
+MODULE_PARM_DESC(irq_shadow, "Diagnostic: SMCs from IRQ context via the high page and the REE shadow (requires shadow_ree)");
+
+#define MTEE_IRQ_PARAM_OFFSET 0x800
+#define MTEE_IRQ_PARAM_SIZE (4 * sizeof(union MTEEC_PARAM))
+
+static DEFINE_MUTEX(mtee_irq_setup_lock);
+static struct mtee_smc_alias mtee_irq_alias;
+static phys_addr_t mtee_irq_page_pa;
+static u8 *mtee_irq_page;
+static atomic_t mtee_irq_traced = ATOMIC_INIT(0);
+
+static int mtee_irq_page_setup(void)
+{
+	struct device_node *node, *region = NULL;
+	struct reserved_mem *rmem = NULL;
+	int ret = 0;
+
+	mutex_lock(&mtee_irq_setup_lock);
+	if (mtee_irq_page)
+		goto out;
+	node = of_find_compatible_node(NULL, NULL, "mediatek,mtee");
+	if (node)
+		region = of_parse_phandle(node, "memory-region", 0);
+	of_node_put(node);
+	if (region)
+		rmem = of_reserved_mem_lookup(region);
+	of_node_put(region);
+	if (!rmem || !mtee_high_ree_range_ok(rmem->base, rmem->size) ||
+	    !pfn_valid(PHYS_PFN(rmem->base)) ||
+	    MTEE_IRQ_PARAM_OFFSET + nr_cpu_ids * MTEE_IRQ_PARAM_SIZE > PAGE_SIZE) {
+		ret = -ENODEV;
+		goto out;
+	}
+	ret = mtee_alias_map_existing(&mtee_irq_alias, pfn_to_page(PHYS_PFN(rmem->base)));
+	if (ret)
+		goto out;
+	mtee_irq_page_pa = rmem->base;
+	/* Publish the page only after the alias exists. */
+	smp_store_release(&mtee_irq_page, (u8 *)phys_to_virt(rmem->base));
+	pr_info("mtee-irq: page pa=%llx alias=%lx\n", (unsigned long long)rmem->base,
+		(unsigned long)mtee_irq_alias.address);
+out:
+	if (ret)
+		pr_info("mtee-irq: setup failed %d\n", ret);
+	mutex_unlock(&mtee_irq_setup_lock);
+	return ret;
+}
+
+static u32 mtee_irq_service_call(u32 handle, u32 op, u32 arg1, struct tz_call_buf *buf)
+{
+	u64 ree_stack[REE_SERVICE_BUFFER_SIZE / sizeof(u64) + 1] __aligned(16);
+	u8 *page = smp_load_acquire(&mtee_irq_page);
+	unsigned long param_address, ree_address;
+	struct arm_smccc_res res;
+	unsigned int i, cpu, step = 0;
+	u64 *ree;
+	u8 *slot;
+	u32 result;
+
+	if (!page)
+		return TZ_RESULT_ERROR_NOT_SUPPORTED;
+	for (i = 0; i < 4; i++) {
+		unsigned int type = (arg1 >> (8 * i)) & 0xff;
+
+		if (type == TZPT_MEM_INPUT || type == TZPT_MEM_OUTPUT || type == TZPT_MEM_INOUT)
+			return TZ_RESULT_ERROR_BAD_PARAMETERS;
+	}
+	/* Like stack_ree_bias=8; the REE buffer itself is the TEE's view. */
+	ree_address = (unsigned long)(ree_stack + 1);
+	ree = mtee_shadow_buffer(ree_address);
+	if (!ree) {
+		if (trace_smc && atomic_inc_return(&mtee_irq_traced) <= 4)
+			pr_info("mtee-irq: REE %lx outside the shadow region\n", ree_address);
+		return TZ_RESULT_ERROR_NOT_SUPPORTED;
+	}
+	memset(ree, 0, REE_SERVICE_BUFFER_SIZE);
+	cpu = smp_processor_id();
+	slot = page + MTEE_IRQ_PARAM_OFFSET + cpu * MTEE_IRQ_PARAM_SIZE;
+	memcpy(slot, buf->param, MTEE_IRQ_PARAM_SIZE);
+	param_address = (unsigned long)(mtee_irq_page_pa + MTEE_IRQ_PARAM_OFFSET +
+					cpu * MTEE_IRQ_PARAM_SIZE + MTEE_LEGACY_VA_OFFSET);
+	if (trace_smc && atomic_inc_return(&mtee_irq_traced) <= 4)
+		pr_info("mtee-irq: handle=%x op=%x types=%x cpu=%u param=%lx ree=%lx\n",
+			handle, op, arg1, cpu, param_address, ree_address);
+	mtee_smc(SMC_MTEE_SERVICE_CALL, handle, op, arg1, param_address, ree_address,
+		 0, 0, &res);
+	for (;;) {
+		if ((u32)res.a0 == SMC_UNK) {
+			result = TZ_RESULT_ERROR_NOT_SUPPORTED;
+			break;
+		}
+		if (!res.a1) {
+			result = res.a3;
+			break;
+		}
+		res.a1 = tz_ree_service(res.a2, (u8 *)ree);
+		mtee_smc(SMC_MTEE_SERVICE_CALL, res.a1, res.a2, res.a3,
+			 param_address, ree_address, 0, 0, &res);
+		step++;
+	}
+	if (trace_smc && atomic_read(&mtee_irq_traced) <= 4)
+		pr_info("mtee-irq: result=%x steps=%u\n", result, step);
+	memcpy(buf->param, slot, MTEE_IRQ_PARAM_SIZE);
+	return result;
+}
+
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			   struct tz_call_buf *buf, const struct mtee_smc_alias *alias)
 {
@@ -788,6 +903,12 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	unsigned long param_address = mtee_smc_address(buf->param);
 	unsigned long ree_address = mtee_smc_address(buf->ree);
 
+	if (irq_shadow && !shadow_ree)
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
+	if (irq_shadow && !in_task())
+		return mtee_irq_service_call(handle, op, arg1, buf);
+	if (irq_shadow && mtee_irq_page_setup())
+		return TZ_RESULT_ERROR_NOT_SUPPORTED;
 	if (shadow_ree && (high_ree || !stack_ree || !legacy_params_only))
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (shadow_ree && mtee_shadow_setup())
