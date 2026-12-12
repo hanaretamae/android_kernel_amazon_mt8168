@@ -1450,7 +1450,7 @@ static struct platform_driver tz_driver = {
 /* Built-in recovery diagnostics must not enter TEE before a watchdog
  * is running. This read-only guard is specific to the onyx MT6589-style WDT.
  */
-static bool require_early_wdt;
+static bool require_early_wdt = IS_ENABLED(CONFIG_MTK_MTEE_EARLY_DIAGNOSTIC);
 module_param(require_early_wdt, bool, 0444);
 MODULE_PARM_DESC(require_early_wdt, "Diagnostic: refuse TEE probe unless the onyx watchdog is enabled");
 

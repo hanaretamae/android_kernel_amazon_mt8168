@@ -101,7 +101,7 @@ struct tz_call_buf {
  * is then resumed. The result is in x3. x4-x17 are not preserved by the TEE
  * (SMCCC 1.0).
  */
-static bool trace_smc;
+static bool trace_smc = IS_ENABLED(CONFIG_MTK_MTEE_EARLY_DIAGNOSTIC);
 module_param(trace_smc, bool, 0644);
 MODULE_PARM_DESC(trace_smc, "Log the first eight SMC responses per call");
 

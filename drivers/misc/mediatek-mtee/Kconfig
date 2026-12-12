@@ -10,3 +10,13 @@ config MTK_MTEE
 
 	  To compile this driver as a module, choose M here: the module will
 	  be called mtk-mtee.
+
+config MTK_MTEE_EARLY_DIAGNOSTIC
+	bool "Diagnose built-in MTEE initialisation with a watchdog guard"
+	depends on MTK_MTEE=y && MEDIATEK_WATCHDOG=y
+	default n
+	help
+	  Recovery diagnostic only. Enable bounded SMC tracing and require
+	  an enabled onyx watchdog before entering the built-in TEE driver.
+	  Supply mtk_wdt.deadline=30 on the kernel command line. This option
+	  does not enable Android handover.
