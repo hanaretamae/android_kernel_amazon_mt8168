@@ -328,6 +328,10 @@ static bool legacy_stack_va;
 module_param(legacy_stack_va, bool, 0444);
 MODULE_PARM_DESC(legacy_stack_va, "Diagnostic: encode actual stack-buffer PA as legacy VA (does not create mappings)");
 
+static bool stack_mem_payloads;
+module_param(stack_mem_payloads, bool, 0444);
+MODULE_PARM_DESC(stack_mem_payloads, "Diagnostic: bounded 128-byte MEM payloads on the aliased task stack");
+
 static bool legacy_params_only;
 module_param(legacy_params_only, bool, 0444);
 MODULE_PARM_DESC(legacy_params_only, "Diagnostic: legacy parameter/UUID alias with native REE address");
@@ -400,12 +404,63 @@ static void mtee_trace_session_input(u32 handle, u32 op, u32 types,
 		pr_info("mtee-input: uuid_bytes=%37phN\n", uuid);
 }
 
+#define MTEE_STACK_MEM_CAPACITY 128
+
+struct mtee_mem_bounce {
+	void *original;
+	u32 size;
+	u32 type;
+	bool used;
+};
+
+static u32 mtee_mem_bounce_prepare(union MTEEC_PARAM *param, u32 type,
+				 struct mtee_mem_bounce *bounce, u8 *storage)
+{
+	bounce->used = false;
+	if (!param->mem.size) {
+		bounce->original = param->mem.buffer;
+		bounce->size = 0;
+		bounce->type = type;
+		bounce->used = true;
+		return TZ_RESULT_SUCCESS;
+	}
+	if (!param->mem.buffer)
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
+	if (param->mem.size > MTEE_STACK_MEM_CAPACITY)
+		return TZ_RESULT_ERROR_NOT_SUPPORTED;
+	bounce->original = param->mem.buffer;
+	bounce->size = param->mem.size;
+	bounce->type = type;
+	if (type == TZPT_MEM_OUTPUT)
+		memset(storage, 0, bounce->size);
+	else
+		memcpy(storage, bounce->original, bounce->size);
+	param->mem.buffer = storage;
+	bounce->used = true;
+	return TZ_RESULT_SUCCESS;
+}
+
+static void mtee_mem_bounce_finish(union MTEEC_PARAM *param,
+				   const struct mtee_mem_bounce *bounce)
+{
+	u32 copied;
+
+	if (!bounce->used)
+		return;
+	copied = param->mem.size < bounce->size ? param->mem.size : bounce->size;
+	if (copied && bounce->type != TZPT_MEM_INPUT)
+		memcpy(bounce->original, param->mem.buffer, copied);
+	param->mem.buffer = bounce->original;
+}
+
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			   struct tz_call_buf *buf, const struct mtee_smc_alias *alias)
 {
 	u64 ree_stack[REE_SERVICE_BUFFER_SIZE / sizeof(u64) + 1] __aligned(16);
 	u64 *ree_buffer = buf->ree;
 	union MTEEC_PARAM param_stack[4];
+	u8 mem_stack[4][MTEE_STACK_MEM_CAPACITY] __aligned(16);
+	struct mtee_mem_bounce mem_bounce[4] = {};
 	void *original_mem[4] = {};
 	bool converted_mem[4] = {};
 	struct mtee_smc_alias borrowed_alias = {};
@@ -416,6 +471,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	unsigned long param_address = mtee_smc_address(buf->param);
 	unsigned long ree_address = mtee_smc_address(buf->ree);
 
+	if (stack_mem_payloads && !legacy_params_only)
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (legacy_params_only && (!legacy_stack_va || !map_legacy_stack))
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (map_legacy_stack && !legacy_stack_va)
@@ -485,6 +542,16 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			if (type != TZPT_MEM_INPUT && type != TZPT_MEM_OUTPUT &&
 			    type != TZPT_MEM_INOUT)
 				continue;
+			if (stack_mem_payloads) {
+				u32 prepared = mtee_mem_bounce_prepare(&param_stack[i], type,
+					&mem_bounce[i], mem_stack[i]);
+
+				if (prepared)
+					return prepared;
+				/* No address translation/dereference for absent payloads. */
+				if (!param_stack[i].mem.size)
+					continue;
+			}
 			if (trace_smc)
 				pr_info("mtee-mem: handle=%x op=%x slot=%u va=%lx bytes=%u\n",
 					handle, op, i, (unsigned long)param_stack[i].mem.buffer,
@@ -555,6 +622,12 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		for (i = 0; i < 4; i++)
 			if (converted_mem[i])
 				param_stack[i].mem.buffer = original_mem[i];
+	}
+	if (stack_mem_payloads) {
+		unsigned int i;
+
+		for (i = 0; i < 4; i++)
+			mtee_mem_bounce_finish(&param_stack[i], &mem_bounce[i]);
 	}
 	if (stack_params)
 		memcpy(buf->param, param_stack, sizeof(param_stack));
