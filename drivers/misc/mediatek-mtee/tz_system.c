@@ -135,6 +135,10 @@ static bool set_ntwi;
 module_param(set_ntwi, bool, 0444);
 MODULE_PARM_DESC(set_ntwi, "Diagnostic: match stock SCTLR nTWI only during SMC");
 
+static bool mask_smc_fiqs;
+module_param(mask_smc_fiqs, bool, 0444);
+MODULE_PARM_DESC(mask_smc_fiqs, "Diagnostic: mask only FIQ across SMC, preserving IRQ state");
+
 static bool capture_registers;
 module_param(capture_registers, bool, 0444);
 MODULE_PARM_DESC(capture_registers, "Diagnostic: capture x0-x17, zero unused x8-x17 inputs");
@@ -230,19 +234,31 @@ static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 		     unsigned long a6, unsigned long a7, struct arm_smccc_res *res)
 {
 	unsigned long flags = 0, saved_tcr, active_tcr;
+	unsigned long saved_daif = 0;
 	unsigned long saved_sctlr, active_sctlr;
 	static bool logged;
 	bool clear_tbi1 = disable_tbi1;
 	bool mask_irqs = mask_smc_irqs;
+	bool mask_fiqs = mask_smc_fiqs;
 	bool enable_ntwi = set_ntwi;
 
-	if (!clear_tbi1 && !mask_irqs && !enable_ntwi) {
+	if (!clear_tbi1 && !mask_irqs && !enable_ntwi && !mask_fiqs) {
 		mtee_raw_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
 		return;
 	}
 	preempt_disable();
 	if (mask_irqs)
 		local_irq_save(flags);
+	if (mask_fiqs) {
+		asm volatile("mrs %0, daif" : "=r"(saved_daif));
+		asm volatile("msr daifset, #1; isb" : : : "memory");
+		if (trace_smc && !logged) {
+			unsigned long observed_daif;
+
+			asm volatile("mrs %0, daif" : "=r"(observed_daif));
+			pr_info("mtee-smc: FIQ context DAIF=%lx/%lx\n", saved_daif, observed_daif);
+		}
+	}
 	asm volatile("mrs %0, tcr_el1" : "=r"(saved_tcr));
 	active_tcr = clear_tbi1 ? saved_tcr & ~(1UL << 38) : saved_tcr;
 	asm volatile("mrs %0, sctlr_el1" : "=r"(saved_sctlr));
@@ -261,6 +277,8 @@ static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 	mtee_raw_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
 	asm volatile("msr sctlr_el1, %0; isb" : : "r"(saved_sctlr) : "memory");
 	asm volatile("msr tcr_el1, %0; isb" : : "r"(saved_tcr) : "memory");
+	if (mask_fiqs)
+		asm volatile("msr daif, %0; isb" : : "r"(saved_daif) : "memory");
 	if (mask_irqs)
 		local_irq_restore(flags);
 	preempt_enable();
