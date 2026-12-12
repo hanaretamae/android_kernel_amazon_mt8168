@@ -369,6 +369,33 @@ static unsigned long mtee_smc_address(const void *buffer)
 	return (unsigned long)virt_to_phys(buffer) + tee_va_offset;
 }
 
+/* Read only active session fields; never dump unused stack/padding bytes. */
+static void mtee_trace_session_input(u32 handle, u32 op, u32 types,
+				     const union MTEEC_PARAM *param)
+{
+	const void *uuid;
+	u32 size;
+
+	if (handle != MTEE_SESSION_HANDLE_SYSTEM ||
+	    op != TZCMD_SYS_SESSION_CREATE || (types & 0xff) != TZPT_MEM_INPUT)
+		return;
+	if (!param)
+		return;
+	uuid = param[0].mem.buffer;
+	size = param[0].mem.size;
+	pr_info("mtee-input: types=%x param_bytes=%zu union_bytes=%zu buffer_offset=%zu size_offset=%zu value_a_offset=%zu value_b_offset=%zu\n",
+		types, 4 * sizeof(*param), sizeof(*param),
+		offsetof(union MTEEC_PARAM, mem.buffer),
+		offsetof(union MTEEC_PARAM, mem.size),
+		offsetof(union MTEEC_PARAM, value.a),
+		offsetof(union MTEEC_PARAM, value.b));
+	pr_info("mtee-input: param=%lx uuid=%lx size=%u\n",
+		(unsigned long)param, (unsigned long)uuid, size);
+	/* A session UUID is 36 characters plus its terminating NUL. */
+	if (uuid && size == 37)
+		pr_info("mtee-input: uuid_bytes=%37phN\n", uuid);
+}
+
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			   struct tz_call_buf *buf, const struct mtee_smc_alias *alias)
 {
@@ -422,6 +449,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			pr_info("mtee-buffer: types=%x uuid_size=%u\n", arg1, params[0].mem.size);
 		}
 	}
+	if (trace_smc)
+		mtee_trace_session_input(handle, op, arg1, (void *)param_address);
 	if (legacy_stack_va) {
 		phys_addr_t physical, stack_page;
 		unsigned int i;
