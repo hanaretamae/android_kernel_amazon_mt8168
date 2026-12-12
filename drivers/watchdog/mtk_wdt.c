@@ -468,7 +468,21 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	mtk_wdt->keep_running =
 		of_property_read_bool(dev->of_node, "mediatek,keep-running");
 
+	mtk_wdt->disable_wdt_extrst =
+		of_property_read_bool(dev->of_node, "mediatek,disable-extrst");
+
+	mtk_wdt->reset_by_toprgu =
+		of_property_read_bool(dev->of_node, "mediatek,reset-by-toprgu");
+
 	mtk_wdt_init(&mtk_wdt->wdt_dev);
+	if (READ_ONCE(deadline)) {
+		err = mtk_wdt_start(&mtk_wdt->wdt_dev);
+		if (err)
+			return err;
+		set_bit(WDOG_HW_RUNNING, &mtk_wdt->wdt_dev.status);
+		dev_info(dev, "diagnostic watchdog armed before device init (deadline=%u)\n",
+			 READ_ONCE(deadline));
+	}
 
 	if (!mtk_wdt->keep_running)
 		watchdog_stop_on_reboot(&mtk_wdt->wdt_dev);
@@ -489,11 +503,6 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
 	}
 
-	mtk_wdt->disable_wdt_extrst =
-		of_property_read_bool(dev->of_node, "mediatek,disable-extrst");
-
-	mtk_wdt->reset_by_toprgu =
-		of_property_read_bool(dev->of_node, "mediatek,reset-by-toprgu");
 
 	return 0;
 }
@@ -551,7 +560,37 @@ static struct platform_driver mtk_wdt_driver = {
 	},
 };
 
-module_platform_driver(mtk_wdt_driver);
+static bool mtk_wdt_registered_early;
+
+#ifndef MODULE
+/* A requested deadline must protect built-in device initialisation too. */
+static int __init mtk_wdt_early_register(void)
+{
+	int ret;
+
+	if (!READ_ONCE(deadline))
+		return 0;
+	ret = platform_driver_register(&mtk_wdt_driver);
+	if (!ret)
+		mtk_wdt_registered_early = true;
+	return ret;
+}
+fs_initcall(mtk_wdt_early_register);
+#endif
+
+static int __init mtk_wdt_driver_init(void)
+{
+	if (mtk_wdt_registered_early)
+		return 0;
+	return platform_driver_register(&mtk_wdt_driver);
+}
+module_init(mtk_wdt_driver_init);
+
+static void __exit mtk_wdt_driver_exit(void)
+{
+	platform_driver_unregister(&mtk_wdt_driver);
+}
+module_exit(mtk_wdt_driver_exit);
 
 module_param(timeout, uint, 0);
 MODULE_PARM_DESC(timeout, "Watchdog heartbeat in seconds");
