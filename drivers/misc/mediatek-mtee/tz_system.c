@@ -132,6 +132,43 @@ static bool set_ntwi;
 module_param(set_ntwi, bool, 0444);
 MODULE_PARM_DESC(set_ntwi, "Diagnostic: match stock SCTLR nTWI only during SMC");
 
+static bool capture_registers;
+module_param(capture_registers, bool, 0444);
+MODULE_PARM_DESC(capture_registers, "Diagnostic: capture x0-x17, zero unused x8-x17 inputs");
+
+/* Use the extended assembly wrapper only to load/store register state.
+ * The function ID and x0-x7 inputs stay the same. This does not negotiate
+ * SMCCC 1.2 or assume that caller-clobbered return registers have ABI meaning.
+ */
+static void mtee_raw_smc(unsigned long a0, unsigned long a1, unsigned long a2,
+			 unsigned long a3, unsigned long a4, unsigned long a5,
+			 unsigned long a6, unsigned long a7, struct arm_smccc_res *res)
+{
+	struct arm_smccc_1_2_regs args = {
+		.a0 = a0, .a1 = a1, .a2 = a2, .a3 = a3,
+		.a4 = a4, .a5 = a5, .a6 = a6, .a7 = a7,
+	};
+	struct arm_smccc_1_2_regs out;
+	static unsigned int captures;
+
+	if (!capture_registers) {
+		arm_smccc_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
+		return;
+	}
+	arm_smccc_1_2_smc(&args, &out);
+	res->a0 = out.a0;
+	res->a1 = out.a1;
+	res->a2 = out.a2;
+	res->a3 = out.a3;
+	if (trace_smc && captures < 8) {
+		pr_info("mtee-regs: step=%u x4=%lx x5=%lx x6=%lx x7=%lx x8=%lx x9=%lx x10=%lx\n",
+			captures, out.a4, out.a5, out.a6, out.a7, out.a8, out.a9, out.a10);
+		pr_info("mtee-regs: step=%u x11=%lx x12=%lx x13=%lx x14=%lx x15=%lx x16=%lx x17=%lx\n",
+			captures, out.a11, out.a12, out.a13, out.a14, out.a15, out.a16, out.a17);
+		captures++;
+	}
+}
+
 static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 		     unsigned long a3, unsigned long a4, unsigned long a5,
 		     unsigned long a6, unsigned long a7, struct arm_smccc_res *res)
@@ -144,7 +181,7 @@ static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 	bool enable_ntwi = set_ntwi;
 
 	if (!clear_tbi1 && !mask_irqs && !enable_ntwi) {
-		arm_smccc_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
+		mtee_raw_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
 		return;
 	}
 	preempt_disable();
@@ -165,7 +202,7 @@ static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 			saved_tcr, observed_tcr, saved_sctlr, observed_sctlr);
 		logged = true;
 	}
-	arm_smccc_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
+	mtee_raw_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
 	asm volatile("msr sctlr_el1, %0; isb" : : "r"(saved_sctlr) : "memory");
 	asm volatile("msr tcr_el1, %0; isb" : : "r"(saved_tcr) : "memory");
 	if (mask_irqs)
