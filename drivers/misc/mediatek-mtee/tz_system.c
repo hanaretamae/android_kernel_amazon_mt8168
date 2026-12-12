@@ -139,6 +139,10 @@ static bool mask_smc_fiqs;
 module_param(mask_smc_fiqs, bool, 0444);
 MODULE_PARM_DESC(mask_smc_fiqs, "Diagnostic: mask only FIQ across SMC, preserving IRQ state");
 
+static bool legacy_event_stream;
+module_param(legacy_event_stream, bool, 0444);
+MODULE_PARM_DESC(legacy_event_stream, "Diagnostic: use measured 4.14 CNTKCTL event interval across SMC");
+
 static bool capture_registers;
 module_param(capture_registers, bool, 0444);
 MODULE_PARM_DESC(capture_registers, "Diagnostic: capture x0-x17, zero unused x8-x17 inputs");
@@ -235,14 +239,16 @@ static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 {
 	unsigned long flags = 0, saved_tcr, active_tcr;
 	unsigned long saved_daif = 0;
+	unsigned long saved_cntkctl = 0, active_cntkctl;
 	unsigned long saved_sctlr, active_sctlr;
 	static bool logged;
 	bool clear_tbi1 = disable_tbi1;
 	bool mask_irqs = mask_smc_irqs;
 	bool mask_fiqs = mask_smc_fiqs;
+	bool use_legacy_event = legacy_event_stream;
 	bool enable_ntwi = set_ntwi;
 
-	if (!clear_tbi1 && !mask_irqs && !enable_ntwi && !mask_fiqs) {
+	if (!clear_tbi1 && !mask_irqs && !enable_ntwi && !mask_fiqs && !use_legacy_event) {
 		mtee_raw_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
 		return;
 	}
@@ -257,6 +263,18 @@ static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 
 			asm volatile("mrs %0, daif" : "=r"(observed_daif));
 			pr_info("mtee-smc: FIQ context DAIF=%lx/%lx\n", saved_daif, observed_daif);
+		}
+	}
+	if (use_legacy_event) {
+		asm volatile("mrs %0, cntkctl_el1" : "=r"(saved_cntkctl));
+		/* EVNTI[7:4] only; preserve event enable/direction and all other bits. */
+		active_cntkctl = (saved_cntkctl & ~0xf0UL) | 0xa0UL;
+		asm volatile("msr cntkctl_el1, %0; isb" : : "r"(active_cntkctl) : "memory");
+		if (trace_smc && !logged) {
+			unsigned long observed_cntkctl;
+
+			asm volatile("mrs %0, cntkctl_el1" : "=r"(observed_cntkctl));
+			pr_info("mtee-smc: event context CNTKCTL=%lx/%lx\n", saved_cntkctl, observed_cntkctl);
 		}
 	}
 	asm volatile("mrs %0, tcr_el1" : "=r"(saved_tcr));
@@ -277,6 +295,8 @@ static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 	mtee_raw_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
 	asm volatile("msr sctlr_el1, %0; isb" : : "r"(saved_sctlr) : "memory");
 	asm volatile("msr tcr_el1, %0; isb" : : "r"(saved_tcr) : "memory");
+	if (use_legacy_event)
+		asm volatile("msr cntkctl_el1, %0; isb" : : "r"(saved_cntkctl) : "memory");
 	if (mask_fiqs)
 		asm volatile("msr daif, %0; isb" : : "r"(saved_daif) : "memory");
 	if (mask_irqs)
