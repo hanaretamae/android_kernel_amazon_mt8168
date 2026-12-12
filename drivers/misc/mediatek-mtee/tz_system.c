@@ -121,6 +121,10 @@ static bool disable_tbi1;
 module_param(disable_tbi1, bool, 0644);
 MODULE_PARM_DESC(disable_tbi1, "Diagnostic: clear TBI1 only during SMC on untagged onyx");
 
+static bool mask_smc_irqs;
+module_param(mask_smc_irqs, bool, 0644);
+MODULE_PARM_DESC(mask_smc_irqs, "Diagnostic: mask IRQs during SMC without changing TBI1");
+
 static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 		     unsigned long a3, unsigned long a4, unsigned long a5,
 		     unsigned long a6, unsigned long a7, struct arm_smccc_res *res)
@@ -128,13 +132,13 @@ static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 	unsigned long flags, saved_tcr, active_tcr;
 	static bool logged;
 
-	if (!disable_tbi1) {
+	if (!disable_tbi1 && !mask_smc_irqs) {
 		arm_smccc_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
 		return;
 	}
 	local_irq_save(flags);
 	asm volatile("mrs %0, tcr_el1" : "=r"(saved_tcr));
-	active_tcr = saved_tcr & ~(1UL << 38);
+	active_tcr = disable_tbi1 ? saved_tcr & ~(1UL << 38) : saved_tcr;
 	asm volatile("msr tcr_el1, %0; isb" : : "r"(active_tcr) : "memory");
 	if (trace_smc && !logged) {
 		unsigned long observed_tcr;
