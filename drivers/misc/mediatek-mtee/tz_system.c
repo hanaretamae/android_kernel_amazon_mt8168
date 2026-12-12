@@ -128,16 +128,22 @@ static bool mask_smc_irqs;
 module_param(mask_smc_irqs, bool, 0644);
 MODULE_PARM_DESC(mask_smc_irqs, "Diagnostic: mask IRQs during SMC without changing TBI1");
 
+static bool set_ntwi;
+module_param(set_ntwi, bool, 0444);
+MODULE_PARM_DESC(set_ntwi, "Diagnostic: match stock SCTLR nTWI only during SMC");
+
 static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 		     unsigned long a3, unsigned long a4, unsigned long a5,
 		     unsigned long a6, unsigned long a7, struct arm_smccc_res *res)
 {
 	unsigned long flags = 0, saved_tcr, active_tcr;
+	unsigned long saved_sctlr, active_sctlr;
 	static bool logged;
 	bool clear_tbi1 = disable_tbi1;
 	bool mask_irqs = mask_smc_irqs;
+	bool enable_ntwi = set_ntwi;
 
-	if (!clear_tbi1 && !mask_irqs) {
+	if (!clear_tbi1 && !mask_irqs && !enable_ntwi) {
 		arm_smccc_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
 		return;
 	}
@@ -146,16 +152,21 @@ static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 		local_irq_save(flags);
 	asm volatile("mrs %0, tcr_el1" : "=r"(saved_tcr));
 	active_tcr = clear_tbi1 ? saved_tcr & ~(1UL << 38) : saved_tcr;
+	asm volatile("mrs %0, sctlr_el1" : "=r"(saved_sctlr));
+	active_sctlr = enable_ntwi ? saved_sctlr | (1UL << 16) : saved_sctlr;
 	asm volatile("msr tcr_el1, %0; isb" : : "r"(active_tcr) : "memory");
+	asm volatile("msr sctlr_el1, %0; isb" : : "r"(active_sctlr) : "memory");
 	if (trace_smc && !logged) {
-		unsigned long observed_tcr;
+		unsigned long observed_tcr, observed_sctlr;
 
 		asm volatile("mrs %0, tcr_el1" : "=r"(observed_tcr));
-		pr_info("mtee-smc: TCR override saved=%lx active=%lx\n",
-			saved_tcr, observed_tcr);
+		asm volatile("mrs %0, sctlr_el1" : "=r"(observed_sctlr));
+		pr_info("mtee-smc: context TCR=%lx/%lx SCTLR=%lx/%lx\n",
+			saved_tcr, observed_tcr, saved_sctlr, observed_sctlr);
 		logged = true;
 	}
 	arm_smccc_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
+	asm volatile("msr sctlr_el1, %0; isb" : : "r"(saved_sctlr) : "memory");
 	asm volatile("msr tcr_el1, %0; isb" : : "r"(saved_tcr) : "memory");
 	if (mask_irqs)
 		local_irq_restore(flags);
