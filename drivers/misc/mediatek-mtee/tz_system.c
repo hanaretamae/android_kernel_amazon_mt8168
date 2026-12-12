@@ -513,6 +513,64 @@ static unsigned int high_ree_bias;
 module_param(high_ree_bias, uint, 0444);
 MODULE_PARM_DESC(high_ree_bias, "Diagnostic: byte offset of the first high REE slot in its page");
 static unsigned int mtee_high_ree_slots = MTEE_HIGH_REE_SLOTS;
+
+/*
+ * Diagnostic: tests 117-154 accepted the REE buffer only while it was on the
+ * calling task's stack, 0x438 bytes below SP (4.14: linear stack; 6.18: the
+ * vmapped stack, whose legacy-formula PA is the wrong page). Map the high
+ * page at its legacy VA as well, and make each SMC with SP inside that alias:
+ * slot i has its REE buffer at 8 + i * 0x480 and SP 0x438 above it, the same
+ * offsets as the 6.18 vmapped stack in tests 122-150. Only the SMC
+ * instruction runs on the alias, with IRQs masked; no C code uses it.
+ */
+#define MTEE_ALIAS_STACK_STRIDE 0x480
+#define MTEE_ALIAS_STACK_REE 0x8
+#define MTEE_ALIAS_STACK_SP 0x438
+#define MTEE_ALIAS_STACK_SLOTS \
+	((PAGE_SIZE - MTEE_ALIAS_STACK_REE - MTEE_ALIAS_STACK_SP) / MTEE_ALIAS_STACK_STRIDE + 1)
+
+static bool alias_smc_stack;
+module_param(alias_smc_stack, bool, 0444);
+MODULE_PARM_DESC(alias_smc_stack, "Diagnostic: SMC with SP on the legacy-VA alias of the high REE page (requires high_ree)");
+
+static struct mtee_smc_alias mtee_high_alias;
+
+static unsigned long mtee_alias_stack_ree_offset(unsigned int slot)
+{
+	return MTEE_ALIAS_STACK_REE + slot * MTEE_ALIAS_STACK_STRIDE;
+}
+
+/* SMCCC 1.0: x0-x17 may change; x18-x30 and SP are preserved by EL3. */
+static void mtee_smc_on_stack(unsigned long a0, unsigned long a1, unsigned long a2,
+			      unsigned long a3, unsigned long a4, unsigned long a5,
+			      unsigned long sp, struct arm_smccc_res *res)
+{
+	register unsigned long x0 asm("x0") = a0;
+	register unsigned long x1 asm("x1") = a1;
+	register unsigned long x2 asm("x2") = a2;
+	register unsigned long x3 asm("x3") = a3;
+	register unsigned long x4 asm("x4") = a4;
+	register unsigned long x5 asm("x5") = a5;
+	register unsigned long x6 asm("x6") = 0;
+	register unsigned long x7 asm("x7") = 0;
+	unsigned long flags;
+
+	local_irq_save(flags);
+	asm volatile("mov x19, sp\n\t"
+		     "mov sp, %[sp]\n\t"
+		     "smc #0\n\t"
+		     "mov sp, x19"
+		     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
+		       "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+		     : [sp] "r"(sp)
+		     : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+		       "x16", "x17", "x19", "memory");
+	local_irq_restore(flags);
+	res->a0 = x0;
+	res->a1 = x1;
+	res->a2 = x2;
+	res->a3 = x3;
+}
 static phys_addr_t mtee_high_ree_base;
 
 static bool mtee_high_ree_range_ok(phys_addr_t base, phys_addr_t size)
@@ -550,6 +608,28 @@ static int mtee_high_ree_setup(void)
 	}
 	/* No slot has been handed out yet: setup runs once, before any get. */
 	mtee_high_ree_slots = (PAGE_SIZE - high_ree_bias) / REE_SERVICE_BUFFER_SIZE;
+	if (alias_smc_stack) {
+		int mapped;
+
+		if (high_ree_bias) {
+			ret = -EINVAL;
+			goto out;
+		}
+		mapped = mtee_alias_map_existing(&mtee_high_alias,
+						 pfn_to_page(PHYS_PFN(rmem->base)));
+		if (mapped) {
+			pr_info("mtee-high-ree: alias map failed %d\n", mapped);
+			ret = mapped;
+			goto out;
+		}
+		if ((unsigned long)mtee_high_alias.address !=
+		    (unsigned long)(rmem->base + MTEE_LEGACY_VA_OFFSET)) {
+			mtee_alias_free(&mtee_high_alias);
+			ret = -EFAULT;
+			goto out;
+		}
+		mtee_high_ree_slots = MTEE_ALIAS_STACK_SLOTS;
+	}
 	sema_init(&mtee_high_ree_free, mtee_high_ree_slots);
 	memset(phys_to_virt(rmem->base), 0, PAGE_SIZE);
 	mtee_high_ree_base = rmem->base;
@@ -572,6 +652,8 @@ static u64 *mtee_high_ree_get(unsigned int *slot)
 	__set_bit(i, &mtee_high_ree_used);
 	spin_unlock(&mtee_high_ree_lock);
 	*slot = i;
+	if (alias_smc_stack)
+		return phys_to_virt(mtee_high_ree_base + mtee_alias_stack_ree_offset(i));
 	return phys_to_virt(mtee_high_ree_base + high_ree_bias + i * REE_SERVICE_BUFFER_SIZE);
 }
 
@@ -636,6 +718,7 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	void *original_mem[4] = {};
 	bool converted_mem[4] = {};
 	unsigned int high_slot = 0;
+	unsigned long alias_sp = 0;
 	bool high_held = false;
 	struct mtee_smc_alias borrowed_alias = {};
 	u32 result;
@@ -645,6 +728,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	unsigned long param_address = mtee_smc_address(buf->param);
 	unsigned long ree_address = mtee_smc_address(buf->ree);
 
+	if (alias_smc_stack && !high_ree)
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (high_ree && !legacy_params_only)
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (high_ree && mtee_high_ree_setup())
@@ -766,9 +851,11 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		if (high_ree_flush)
 			mtee_high_ree_to_tee(ree_buffer);
 		ree_address = (unsigned long)(virt_to_phys(ree_buffer) + MTEE_LEGACY_VA_OFFSET);
+		if (alias_smc_stack)
+			alias_sp = ree_address + MTEE_ALIAS_STACK_SP;
 		if (trace_smc)
-			pr_info("mtee-high-ree: handle=%x op=%x slot=%u ree=%lx\n",
-				handle, op, high_slot, ree_address);
+			pr_info("mtee-high-ree: handle=%x op=%x slot=%u ree=%lx sp=%lx\n",
+				handle, op, high_slot, ree_address, alias_sp);
 	}
 	if (trace_smc)
 		pr_info("mtee-smc: handle=%x op=%x param=%lx ree=%lx offset=%lx vmalloc=%u\n",
@@ -777,9 +864,13 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		mtee_alias_sync(alias);
 	if (trace_ree_shadow)
 		mtee_trace_ree_shadow("before", 0, ree_address, ree_buffer);
-	mtee_smc(SMC_MTEE_SERVICE_CALL, handle, op, arg1,
-		      param_address, ree_address,
-		      0, 0, &res);
+	if (alias_sp)
+		mtee_smc_on_stack(SMC_MTEE_SERVICE_CALL, handle, op, arg1,
+				  param_address, ree_address, alias_sp, &res);
+	else
+		mtee_smc(SMC_MTEE_SERVICE_CALL, handle, op, arg1,
+			      param_address, ree_address,
+			      0, 0, &res);
 	for (;;) {
 		if (high_held && high_ree_flush)
 			mtee_high_ree_from_tee(ree_buffer);
@@ -813,8 +904,12 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			mtee_high_ree_to_tee(ree_buffer);
 		if (alias)
 			mtee_alias_sync(alias);
-		mtee_smc(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
-			      param_address, ree_address, 0, 0, &res);
+		if (alias_sp)
+			mtee_smc_on_stack(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
+					  param_address, ree_address, alias_sp, &res);
+		else
+			mtee_smc(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
+				      param_address, ree_address, 0, 0, &res);
 		step++;
 	}
 	if (legacy_stack_va) {
