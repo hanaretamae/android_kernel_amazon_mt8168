@@ -28,6 +28,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/reset-controller.h>
+#include <linux/string.h>
 #include <linux/timekeeping.h>
 #include <linux/types.h>
 #include <linux/watchdog.h>
@@ -56,6 +57,11 @@
 
 #define WDT_SWRST		0x14
 #define WDT_SWRST_KEY		0x1209
+
+/* Kept over a watchdog reset; the onyx (MT8168) LK reads the reboot reason here. */
+#define WDT_NONRST_REG2		0x24
+#define WDT_NONRST2_RECOVERY	BIT(1)
+#define WDT_NONRST2_BOOTLOADER	BIT(2)
 
 #define WDT_SWSYSRST		0x18U
 #define WDT_SWSYS_RST_KEY	0x88000000
@@ -96,6 +102,8 @@ struct mtk_wdt_dev {
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
 	bool keep_running;
+	bool nonrst_reboot_reason;
+	bool recovery_to_bootloader;
 };
 
 struct mtk_wdt_data {
@@ -259,10 +267,29 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 			   unsigned long action, void *data)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
+	const char *cmd = data;
 	void __iomem *wdt_base;
-	u32 reg;
+	u32 reg, bit = 0;
 
 	wdt_base = mtk_wdt->wdt_base;
+
+	/*
+	 * Android init passes "bootloader,<reason>" (e.g. bootstrap-apexd-failed)
+	 * and "recovery". Trials that carry this kernel on the recovery
+	 * partition send recovery requests to fastboot instead, so that LK does
+	 * not start the kernel again over its own early log.
+	 */
+	if (mtk_wdt->nonrst_reboot_reason && cmd) {
+		if (str_has_prefix(cmd, "bootloader"))
+			bit = WDT_NONRST2_BOOTLOADER;
+		else if (str_has_prefix(cmd, "recovery"))
+			bit = mtk_wdt->recovery_to_bootloader ?
+			      WDT_NONRST2_BOOTLOADER : WDT_NONRST2_RECOVERY;
+	}
+	if (bit) {
+		reg = readl(wdt_base + WDT_NONRST_REG2);
+		writel(reg | bit, wdt_base + WDT_NONRST_REG2);
+	}
 
 	/* Enable reset in order to issue a system reset instead of an IRQ */
 	reg = readl(wdt_base + WDT_MODE);
@@ -478,6 +505,10 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	mtk_wdt->keep_running =
 		of_property_read_bool(dev->of_node, "mediatek,keep-running");
+	mtk_wdt->nonrst_reboot_reason =
+		of_property_read_bool(dev->of_node, "mediatek,nonrst-reboot-reason");
+	mtk_wdt->recovery_to_bootloader =
+		of_property_read_bool(dev->of_node, "mediatek,recovery-to-bootloader");
 
 	mtk_wdt->disable_wdt_extrst =
 		of_property_read_bool(dev->of_node, "mediatek,disable-extrst");
