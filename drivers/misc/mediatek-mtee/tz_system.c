@@ -14,6 +14,7 @@
 
 #include <linux/module.h>
 #include <linux/arm-smccc.h>
+#include <linux/io.h>
 #include <linux/types.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
@@ -101,15 +102,38 @@ static bool trace_smc;
 module_param(trace_smc, bool, 0644);
 MODULE_PARM_DESC(trace_smc, "Log the first eight SMC responses per call");
 
+/* Optional firmware ABI: physical address + a board-supplied legacy offset.
+ * Only the kmalloc-backed SMC parameter and REE buffers are translated here.
+ */
+static unsigned long tee_va_offset;
+module_param(tee_va_offset, ulong, 0644);
+MODULE_PARM_DESC(tee_va_offset, "Legacy firmware VA offset for SMC buffers (0: native VA)");
+
+static bool physical_buffers;
+module_param(physical_buffers, bool, 0644);
+MODULE_PARM_DESC(physical_buffers, "Pass physical SMC buffers when no legacy offset is set");
+
+static unsigned long mtee_smc_address(const void *buffer)
+{
+	if (!tee_va_offset && !physical_buffers)
+		return (unsigned long)buffer;
+	return (unsigned long)virt_to_phys(buffer) + tee_va_offset;
+}
+
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			   struct tz_call_buf *buf)
 {
 	struct arm_smccc_res res;
 	unsigned long reply;
 	unsigned int step = 0;
+	unsigned long param_address = mtee_smc_address(buf->param);
+	unsigned long ree_address = mtee_smc_address(buf->ree);
 
+	if (trace_smc)
+		pr_info("mtee-smc: handle=%x op=%x param=%lx ree=%lx offset=%lx\n",
+			handle, op, param_address, ree_address, tee_va_offset);
 	arm_smccc_smc(SMC_MTEE_SERVICE_CALL, handle, op, arg1,
-		      (unsigned long)buf->param, (unsigned long)buf->ree,
+		      param_address, ree_address,
 		      0, 0, &res);
 	for (;;) {
 		if (trace_smc && step < 8)
@@ -127,8 +151,7 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		 */
 		reply = tz_ree_service(res.a2, (u8 *)buf->ree);
 		arm_smccc_smc(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
-			      (unsigned long)buf->param, (unsigned long)buf->ree,
-			      0, 0, &res);
+			      param_address, ree_address, 0, 0, &res);
 		step++;
 	}
 }
