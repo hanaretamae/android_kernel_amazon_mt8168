@@ -19,6 +19,7 @@
 #include <linux/types.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/delay.h>
 #include <linux/kthread.h>
 #include <linux/uaccess.h>
@@ -153,6 +154,10 @@ static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 	local_irq_restore(flags);
 }
 
+static bool vmalloc_buffers;
+module_param(vmalloc_buffers, bool, 0444);
+MODULE_PARM_DESC(vmalloc_buffers, "Diagnostic: use mapped vmalloc SMC buffers (native VA only)");
+
 static unsigned long mtee_smc_address(const void *buffer)
 {
 	if (!tee_va_offset && !physical_buffers)
@@ -170,8 +175,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	unsigned long ree_address = mtee_smc_address(buf->ree);
 
 	if (trace_smc)
-		pr_info("mtee-smc: handle=%x op=%x param=%lx ree=%lx offset=%lx\n",
-			handle, op, param_address, ree_address, tee_va_offset);
+		pr_info("mtee-smc: handle=%x op=%x param=%lx ree=%lx offset=%lx vmalloc=%u\n",
+			handle, op, param_address, ree_address, tee_va_offset, vmalloc_buffers);
 	mtee_smc(SMC_MTEE_SERVICE_CALL, handle, op, arg1,
 		      param_address, ree_address,
 		      0, 0, &res);
@@ -206,9 +211,16 @@ int KREE_TeeServiceCallNoCheck(KREE_SESSION_HANDLE handle,
 {
 	struct tz_call_buf *buf;
 	int ret;
+	bool use_vmalloc = vmalloc_buffers;
 
+	/* vmalloc is a diagnostic for task context with native addresses only. */
+	if (use_vmalloc && (!in_task() || tee_va_offset || physical_buffers))
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	/* TZCMD_SYS_IRQ comes from the interrupt handler. */
-	buf = kzalloc(sizeof(*buf), in_task() ? GFP_KERNEL : GFP_ATOMIC);
+	if (use_vmalloc)
+		buf = vzalloc(sizeof(*buf));
+	else
+		buf = kzalloc(sizeof(*buf), in_task() ? GFP_KERNEL : GFP_ATOMIC);
 	if (!buf)
 		return TZ_RESULT_ERROR_OUT_OF_MEMORY;
 	memcpy(buf->param, param, sizeof(buf->param));
@@ -216,7 +228,10 @@ int KREE_TeeServiceCallNoCheck(KREE_SESSION_HANDLE handle,
 	ret = (int)tz_service_call(handle, command, paramTypes, buf);
 
 	memcpy(param, buf->param, sizeof(buf->param));
-	kfree(buf);
+	if (use_vmalloc)
+		vfree(buf);
+	else
+		kfree(buf);
 	return ret;
 }
 
