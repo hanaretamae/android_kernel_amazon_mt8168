@@ -5,6 +5,7 @@
 #include <linux/irqflags.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
+#include <linux/module.h>
 #include <linux/preempt.h>
 #include <linux/sched.h>
 #include <linux/vmalloc.h>
@@ -12,6 +13,14 @@
 #include <asm/memory.h>
 #include <asm/pgtable.h>
 #include "tz_smc_alias.h"
+
+/* NS never dereferences an AttrIndx=4 alias: it is device memory in 6.18,
+ * but normal memory in the measured 4.14 MAIR layout. Only firmware gets it.
+ * This does not change MAIR or any existing page table entry.
+ */
+static bool alias_attr4;
+module_param(alias_attr4, bool, 0444);
+MODULE_PARM_DESC(alias_attr4, "Diagnostic: legacy AttrIndx=4 on the private SMC alias only");
 
 #if IS_BUILTIN(CONFIG_MTK_MTEE)
 void mtee_alias_free(struct mtee_smc_alias *alias)
@@ -27,6 +36,7 @@ int mtee_alias_alloc(struct mtee_smc_alias *alias, size_t size)
 {
 	const unsigned long offset = 0xffffffbfc0000000UL;
 	unsigned long address;
+	pgprot_t prot = PAGE_KERNEL;
 	int ret;
 
 	*alias = (struct mtee_smc_alias) {};
@@ -55,7 +65,9 @@ int mtee_alias_alloc(struct mtee_smc_alias *alias, size_t size)
 		ret = -EADDRNOTAVAIL;
 		goto fail;
 	}
-	ret = vmap_pages_range(address, address + PAGE_SIZE, PAGE_KERNEL,
+	if (alias_attr4)
+		prot = __pgprot((pgprot_val(prot) & ~PTE_ATTRINDX_MASK) | PTE_ATTRINDX(4));
+	ret = vmap_pages_range(address, address + PAGE_SIZE, prot,
 			&alias->page, PAGE_SHIFT);
 	if (ret)
 		goto fail;
@@ -65,6 +77,8 @@ int mtee_alias_alloc(struct mtee_smc_alias *alias, size_t size)
 	}
 	alias->normal = page_address(alias->page);
 	alias->address = (void *)address;
+	pr_info("mtee-alias: mapping prot=%llx attr4=%u\n",
+		(unsigned long long)pgprot_val(prot), alias_attr4);
 	return 0;
 fail:
 	mtee_alias_free(alias);
@@ -101,6 +115,9 @@ int mtee_alias_selftest(void)
 	u64 *normal, *mapped;
 	int ret;
 
+	/* The visibility selftest dereferences the alias: never use device attr. */
+	if (alias_attr4)
+		return -EOPNOTSUPP;
 	ret = mtee_alias_alloc(&alias, sizeof(u64));
 	if (ret)
 		return ret;
