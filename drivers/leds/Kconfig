@@ -1020,6 +1020,14 @@ config LEDS_ACER_A500
 	  This option enables support for the Power Button LED of
 	  Acer Iconia Tab A500.
 
+config LEDS_ONYX_LCD_BACKLIGHT
+	tristate "lcd-backlight LED for the Amazon onyx lights HAL"
+	depends on LEDS_CLASS && BACKLIGHT_CLASS_DEVICE
+	help
+	  Offers the LED lcd-backlight that the stock lights HAL of the
+	  Amazon Fire HD 8 Plus (onyx) writes the panel brightness to, and
+	  passes it on to the mt6370-backlight backlight device.
+
 source "drivers/leds/blink/Kconfig"
 
 comment "Flash and Torch LED drivers"
