@@ -17,6 +17,7 @@
 #include <linux/cpumask.h>
 #include <linux/sched.h>
 #include <linux/smp.h>
+#include "tz_linear_stack.h"
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <linux/proc_fs.h>
@@ -1481,6 +1482,10 @@ static int mtee_check_watchdog(void)
 	return 0;
 }
 
+static bool stack_selftest;
+module_param(stack_selftest, bool, 0444);
+MODULE_PARM_DESC(stack_selftest, "Diagnostic: test a linear stack and skip TEE registration");
+
 static int __init register_tz_driver(void)
 {
 	int ret = mtee_check_watchdog();
@@ -1488,6 +1493,12 @@ static int __init register_tz_driver(void)
 	if (ret) {
 		pr_warn("mtee-watchdog: not armed; skipping TEE probe\n");
 		return ret;
+	}
+
+	if (stack_selftest) {
+		ret = mtee_linear_stack_selftest();
+		pr_info("mtee-linear-stack: selftest result=%d; TEE probe skipped\n", ret);
+		return ret ? ret : -ECANCELED;
 	}
 
 	if (platform_driver_register(&tz_driver)) {
