@@ -1,0 +1,440 @@
+/*
+ * Copyright (C) 2015 MediaTek Inc.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 2 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ */
+
+
+#include <linux/module.h>
+#include <linux/types.h>
+#include <linux/mm.h>
+#include <linux/slab.h>
+#include <linux/delay.h>
+#include <linux/kthread.h>
+#include <linux/uaccess.h>
+
+#include "tz_cross/trustzone.h"
+#include "tz_cross/ta_system.h"
+#include "trustzone/kree/system.h"
+#include "kree_int.h"
+#include "sys_ipc.h"
+#include "kree/mem.h"
+
+
+#define ARM_SMC_CALLING_CONVENTION
+
+static int KREE_ServPuts(u32 op, u8 param[REE_SERVICE_BUFFER_SIZE]);
+static int KREE_ServUSleep(u32 op, u8 param[REE_SERVICE_BUFFER_SIZE]);
+static int tz_ree_service(u32 op, u8 param[REE_SERVICE_BUFFER_SIZE]);
+static int KREE_ServThread_Create(u32 op,
+					u8 uparam[REE_SERVICE_BUFFER_SIZE]);
+
+static const KREE_REE_Service_Func ree_service_funcs[] = {
+	0,
+	KREE_ServPuts,
+	KREE_ServUSleep,
+	KREE_ServMutexCreate,
+	KREE_ServMutexDestroy,
+	KREE_ServMutexLock,
+	KREE_ServMutexUnlock,
+	KREE_ServMutexTrylock,
+	KREE_ServMutexIslock,
+	KREE_ServSemaphoreCreate,
+	KREE_ServSemaphoreDestroy,
+	KREE_ServSemaphoreDown,
+	KREE_ServSemaphoreDownTimeout,
+	KREE_ServSemaphoreDowntrylock,
+	KREE_ServSemaphoreUp,
+#if 0
+	KREE_ServWaitqCreate,
+	KREE_ServWaitqDestroy,
+	KREE_ServWaitqWaitevent,
+	KREE_ServWaitqWaiteventTimeout,
+	KREE_ServWaitqWakeup,
+#endif
+	KREE_ServRequestIrq,
+	KREE_ServEnableIrq,
+	KREE_ServEnableClock,
+	KREE_ServDisableClock,
+	KREE_ServThread_Create,
+
+	KREE_ServSemaphoreDownInterruptible,
+	NULL,
+	NULL,
+	KREE_ServPMGet,
+	KREE_ServPMPut,
+};
+
+#define ree_service_funcs_num \
+	(ARRAY_SIZE(ree_service_funcs))
+
+#define SMC_UNK 0xffffffff
+#define SMC_MTEE_SERVICE_CALL (0x72000008)
+
+/*
+ * The TEE is handed kernel virtual addresses (the parameter array, the REE
+ * service buffer, MEM parameter buffers) and translates them itself. The
+ * vendor 4.14 kernel had them on the stack, which is vmap'd here; keep them
+ * in the linear map (kmalloc).
+ */
+struct tz_call_buf {
+	union MTEEC_PARAM param[4];
+	u64 ree[REE_SERVICE_BUFFER_SIZE / sizeof(u64)];
+};
+
+/*
+ * One MTEE service call. The TEE gets the parameter array (x4) and a buffer
+ * for REE service requests (x5), and returns with x1 != 0 while it needs a
+ * REE service (x2 is the service, its parameters are in the buffer); the call
+ * is then resumed. The result is in x3. x4-x17 are not preserved by the TEE
+ * (SMCCC 1.0).
+ */
+static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
+			   struct tz_call_buf *buf)
+{
+	register u64 x0 asm("x0") = SMC_MTEE_SERVICE_CALL;
+	register u64 x1 asm("x1") = handle;
+	register u64 x2 asm("x2") = op;
+	register u64 x3 asm("x3") = arg1;
+	register u64 x4 asm("x4") = (unsigned long)buf->param;
+	register u64 x5 asm("x5") = (unsigned long)buf->ree;
+
+	asm volatile("smc #0"
+		     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5)
+		     :
+		     : "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+		       "x14", "x15", "x16", "x17", "memory");
+
+	while (x1 != 0 && x0 != SMC_UNK) {
+		/* The TEE needs a REE service: x2, parameters in buf->ree. */
+		x1 = tz_ree_service(x2, (u8 *)buf->ree);
+
+		/* Done: back to the TEE. */
+		x0 = SMC_MTEE_SERVICE_CALL;
+		asm volatile("smc #0"
+			     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+			     :
+			     : "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+			       "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+			       "memory");
+	}
+
+	return x3;
+}
+
+/*
+ * param[] MEM buffers must be in the linear map (KREE_TeeServiceCall and the
+ * ioctl path copy them there).
+ */
+int KREE_TeeServiceCallNoCheck(KREE_SESSION_HANDLE handle,
+					uint32_t command, uint32_t paramTypes,
+					union MTEEC_PARAM param[4])
+{
+	struct tz_call_buf *buf;
+	int ret;
+
+	/* TZCMD_SYS_IRQ comes from the interrupt handler. */
+	buf = kzalloc(sizeof(*buf), in_task() ? GFP_KERNEL : GFP_ATOMIC);
+	if (!buf)
+		return TZ_RESULT_ERROR_OUT_OF_MEMORY;
+	memcpy(buf->param, param, sizeof(buf->param));
+
+	ret = (int)tz_service_call(handle, command, paramTypes, buf);
+
+	memcpy(param, buf->param, sizeof(buf->param));
+	kfree(buf);
+	return ret;
+}
+
+
+int KREE_TeeServiceCall(KREE_SESSION_HANDLE handle, uint32_t command,
+			      uint32_t paramTypes, union MTEEC_PARAM oparam[4])
+{
+	int i, do_copy = 0;
+	int ret;
+	uint32_t tmpTypes;
+	union MTEEC_PARAM param[4];
+
+	/* Parameter processing. */
+	memset(param, 0, sizeof(param));
+	tmpTypes = paramTypes;
+	for (i = 0; tmpTypes; i++) {
+		enum TZ_PARAM_TYPES type = tmpTypes & 0xff;
+
+		tmpTypes >>= 8;
+		switch (type) {
+		case TZPT_VALUE_INPUT:
+		case TZPT_VALUE_INOUT:
+			param[i] = oparam[i];
+			break;
+		case TZPT_VALUE_OUTPUT:
+			/* reset to zero if output */
+			param[i].value.a = 0;
+			param[i].value.b = 0;
+			break;
+
+		case TZPT_MEM_INPUT:
+		case TZPT_MEM_OUTPUT:
+		case TZPT_MEM_INOUT:
+			/* Check if point to kernel low memory */
+			param[i] = oparam[i];
+			if (param[i].mem.buffer < (void *)PAGE_OFFSET ||
+			    param[i].mem.buffer >= high_memory) {
+				/* No, we need to copy.... */
+				if (param[i].mem.size > TEE_PARAM_MEM_LIMIT) {
+					param[i].mem.buffer = 0;
+					ret = TZ_RESULT_ERROR_OUT_OF_MEMORY;
+					goto error;
+				}
+
+				param[i].mem.buffer = kmalloc(
+						param[i].mem.size, GFP_KERNEL);
+				if (!param[i].mem.buffer) {
+					ret = TZ_RESULT_ERROR_OUT_OF_MEMORY;
+					goto error;
+				}
+
+				if (type != TZPT_MEM_OUTPUT)
+					memcpy(param[i].mem.buffer,
+						oparam[i].mem.buffer,
+						param[i].mem.size);
+			}
+			break;
+
+		case TZPT_MEMREF_INPUT:
+		case TZPT_MEMREF_OUTPUT:
+		case TZPT_MEMREF_INOUT:
+			/* Check if share memory is valid. */
+			/* Not done yet. */
+			param[i] = oparam[i];
+			break;
+
+		default:
+			/* Bad format, return. */
+			return TZ_RESULT_ERROR_BAD_FORMAT;
+		}
+	}
+
+	/* Real call. */
+	do_copy = 1;
+	ret = KREE_TeeServiceCallNoCheck(handle, command, paramTypes, param);
+
+error:
+	tmpTypes = paramTypes;
+	for (i = 0; tmpTypes; i++) {
+		enum TZ_PARAM_TYPES type = tmpTypes & 0xff;
+
+		tmpTypes >>= 8;
+		switch (type) {
+		case TZPT_VALUE_INOUT:
+		case TZPT_VALUE_OUTPUT:
+			oparam[i] = param[i];
+			break;
+
+		case TZPT_MEM_INPUT:
+		case TZPT_MEM_OUTPUT:
+		case TZPT_MEM_INOUT:
+			/* Check if point to kernel memory */
+			if (param[i].mem.buffer &&
+			(param[i].mem.buffer != oparam[i].mem.buffer)) {
+				if (type != TZPT_MEM_INPUT && do_copy)
+					memcpy(oparam[i].mem.buffer,
+						param[i].mem.buffer,
+						param[i].mem.size);
+				kfree(param[i].mem.buffer);
+			}
+			break;
+
+		case TZPT_MEMREF_INPUT:
+		case TZPT_MEMREF_OUTPUT:
+		case TZPT_MEMREF_INOUT:
+		case TZPT_VALUE_INPUT:
+		default:
+			/* Nothing to do */
+			break;
+		}
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL(KREE_TeeServiceCall);
+
+static int KREE_ServPuts(u32 op, u8 param[REE_SERVICE_BUFFER_SIZE])
+{
+	param[REE_SERVICE_BUFFER_SIZE - 1] = 0;
+	pr_info("%s", param);
+	return TZ_RESULT_SUCCESS;
+}
+
+static int KREE_ServUSleep(u32 op, u8 uparam[REE_SERVICE_BUFFER_SIZE])
+{
+	struct ree_service_usleep *param = (struct ree_service_usleep *)uparam;
+
+	usleep_range(param->ustime-1, param->ustime);
+	return TZ_RESULT_SUCCESS;
+}
+
+/* TEE Kthread create by REE service, TEE service call body
+ */
+static int kree_thread_function(void *arg)
+{
+	union MTEEC_PARAM param[4];
+	uint32_t paramTypes;
+	int ret;
+	struct REE_THREAD_INFO *info = (struct REE_THREAD_INFO *)arg;
+
+	paramTypes = TZ_ParamTypes2(TZPT_VALUE_INPUT, TZPT_VALUE_OUTPUT);
+	param[0].value.a = (uint32_t) info->handle;
+
+	/* free parameter resource */
+	kfree(info);
+
+	/* create TEE kthread */
+	ret = KREE_TeeServiceCall(
+			(KREE_SESSION_HANDLE) MTEE_SESSION_HANDLE_SYSTEM,
+			TZCMD_SYS_THREAD_CREATE, paramTypes, param);
+
+	return ret;
+}
+
+/* TEE Kthread create by REE service
+ */
+static int KREE_ServThread_Create(u32 op,
+			u8 uparam[REE_SERVICE_BUFFER_SIZE])
+{
+	struct REE_THREAD_INFO *info;
+
+	/* get parameters */
+	/* the resource will be freed after the thread stops */
+	info = kmalloc(sizeof(struct REE_THREAD_INFO), GFP_KERNEL);
+	if (info == NULL)
+		return TZ_RESULT_ERROR_OUT_OF_MEMORY;
+
+	memcpy(info, uparam, sizeof(struct REE_THREAD_INFO));
+
+	/* create thread and run ... */
+	if (!kthread_run(kree_thread_function, info, info->name))
+		return TZ_RESULT_ERROR_GENERIC;
+
+	return TZ_RESULT_SUCCESS;
+}
+
+
+static int tz_ree_service(u32 op, u8 param[REE_SERVICE_BUFFER_SIZE])
+{
+	KREE_REE_Service_Func func;
+
+	if (op >= ree_service_funcs_num)
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
+
+	func = ree_service_funcs[op];
+	if (!func)
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
+
+	return (func) (op, param);
+}
+
+
+int KREE_InitTZ(void)
+{
+	uint32_t paramTypes;
+	union MTEEC_PARAM param[4];
+	int ret;
+
+	paramTypes = TZPT_NONE;
+	ret = KREE_TeeServiceCall(
+			(KREE_SESSION_HANDLE) MTEE_SESSION_HANDLE_SYSTEM,
+			TZCMD_SYS_INIT, paramTypes, param);
+
+	return ret;
+}
+
+
+int KREE_CreateSession(const char *ta_uuid, KREE_SESSION_HANDLE *pHandle)
+{
+	uint32_t paramTypes;
+	union MTEEC_PARAM param[4];
+	int ret;
+
+	if (!ta_uuid || !pHandle)
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
+
+	param[0].mem.buffer = (char *)ta_uuid;
+	param[0].mem.size = strlen(ta_uuid) + 1;
+	paramTypes = TZ_ParamTypes2(TZPT_MEM_INPUT, TZPT_VALUE_OUTPUT);
+
+	ret = KREE_TeeServiceCall(
+			(KREE_SESSION_HANDLE) MTEE_SESSION_HANDLE_SYSTEM,
+			TZCMD_SYS_SESSION_CREATE, paramTypes, param);
+
+	if (ret == TZ_RESULT_SUCCESS)
+		*pHandle = (KREE_SESSION_HANDLE)param[1].value.a;
+
+	return ret;
+}
+EXPORT_SYMBOL(KREE_CreateSession);
+
+int KREE_CreateSessionWithTag(const char *ta_uuid,
+					KREE_SESSION_HANDLE *pHandle,
+					const char *tag)
+{
+	uint32_t paramTypes;
+	union MTEEC_PARAM param[4];
+	int ret;
+
+	if (!ta_uuid || !pHandle)
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
+
+	param[0].mem.buffer = (char *)ta_uuid;
+	param[0].mem.size = strlen(ta_uuid) + 1;
+	param[1].mem.buffer = (char *)tag;
+	if (tag != NULL && strlen(tag) != 0)
+		param[1].mem.size = strlen(tag) + 1;
+	else
+		param[1].mem.size = 0;
+	paramTypes = TZ_ParamTypes3(TZPT_MEM_INPUT,
+					TZPT_MEM_INPUT,
+					TZPT_VALUE_OUTPUT);
+
+	ret = KREE_TeeServiceCall(
+			(KREE_SESSION_HANDLE) MTEE_SESSION_HANDLE_SYSTEM,
+			TZCMD_SYS_SESSION_CREATE_WITH_TAG, paramTypes, param);
+
+	if (ret == TZ_RESULT_SUCCESS)
+		*pHandle = (KREE_SESSION_HANDLE)param[2].value.a;
+
+	return ret;
+}
+EXPORT_SYMBOL(KREE_CreateSessionWithTag);
+
+int KREE_CloseSession(KREE_SESSION_HANDLE handle)
+{
+	uint32_t paramTypes;
+	union MTEEC_PARAM param[4];
+	int ret;
+
+	param[0].value.a = (uint32_t) handle;
+	paramTypes = TZ_ParamTypes1(TZPT_VALUE_INPUT);
+
+	ret = KREE_TeeServiceCall(
+			(KREE_SESSION_HANDLE) MTEE_SESSION_HANDLE_SYSTEM,
+			TZCMD_SYS_SESSION_CLOSE, paramTypes, param);
+
+	return ret;
+}
+EXPORT_SYMBOL(KREE_CloseSession);
+
+#include "tz_cross/tz_error_strings.h"
+
+const char *TZ_GetErrorString(int res)
+{
+	return _TZ_GetErrorString(res);
+}
+EXPORT_SYMBOL(TZ_GetErrorString);

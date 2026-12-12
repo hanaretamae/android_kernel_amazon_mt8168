@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0
+config MTK_MTEE
+	tristate "MediaTek in-house TEE (MTEE/KREE) client"
+	depends on ARM64 && OF
+	help
+	  Client for MediaTek's in-house trusted execution environment
+	  (MTEE), as on MT8168. It provides /dev/trustzone, which the vendor
+	  keymaster and gatekeeper HALs use. Ported from the MT8168 vendor
+	  kernel (drivers/misc/mediatek/mtee).
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called mtk-mtee.
