@@ -316,6 +316,10 @@ static bool stack_ree;
 module_param(stack_ree, bool, 0444);
 MODULE_PARM_DESC(stack_ree, "Diagnostic: REE buffer on the current task stack (native VA only)");
 
+static bool stack_params;
+module_param(stack_params, bool, 0444);
+MODULE_PARM_DESC(stack_params, "Diagnostic: parameter array on current task stack (native VA only)");
+
 static unsigned long mtee_smc_address(const void *buffer)
 {
 	if (!tee_va_offset && !physical_buffers)
@@ -328,16 +332,24 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 {
 	u64 ree_stack[REE_SERVICE_BUFFER_SIZE / sizeof(u64)];
 	u64 *ree_buffer = buf->ree;
+	union MTEEC_PARAM param_stack[4];
+	u32 result;
 	struct arm_smccc_res res;
 	unsigned long reply;
 	unsigned int step = 0;
 	unsigned long param_address = mtee_smc_address(buf->param);
 	unsigned long ree_address = mtee_smc_address(buf->ree);
 
-	if (stack_ree) {
+	if (stack_ree || stack_params) {
 		/* Never feed a vmapped stack to virt_to_phys or an alias offset. */
 		if (alias || tee_va_offset || physical_buffers || !in_task())
 			return TZ_RESULT_ERROR_BAD_PARAMETERS;
+	}
+	if (stack_params) {
+		memcpy(param_stack, buf->param, sizeof(param_stack));
+		param_address = (unsigned long)param_stack;
+	}
+	if (stack_ree) {
 		memset(ree_stack, 0, sizeof(ree_stack));
 		ree_buffer = ree_stack;
 		ree_address = (unsigned long)ree_buffer;
@@ -364,10 +376,14 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			pr_info("mtee-smc: step=%u x0=%lx x1=%lx x2=%lx x3=%lx\n",
 				step, res.a0, res.a1, res.a2, res.a3);
 		/* SMCCC error codes may be zero- or sign-extended. */
-		if ((u32)res.a0 == SMC_UNK)
-			return TZ_RESULT_ERROR_NOT_SUPPORTED;
-		if (!res.a1)
-			return res.a3;
+		if ((u32)res.a0 == SMC_UNK) {
+			result = TZ_RESULT_ERROR_NOT_SUPPORTED;
+			break;
+		}
+		if (!res.a1) {
+			result = res.a3;
+			break;
+		}
 
 		/* Keep all returned values in ordinary C storage across
 		 * the REE callback, which can clobber x0-x17. The kernel's
@@ -380,6 +396,9 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			      param_address, ree_address, 0, 0, &res);
 		step++;
 	}
+	if (stack_params)
+		memcpy(buf->param, param_stack, sizeof(param_stack));
+	return result;
 }
 
 /*
