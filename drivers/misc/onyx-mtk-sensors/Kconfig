@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0
+config ONYX_MTK_SENSORS
+	tristate "MediaTek sensors-1.0 accelerometer (mc34xx) for Amazon onyx"
+	depends on I2C && OF
+	help
+	  The accelerometer (mCube MC3416) through MediaTek's sensors-1.0
+	  interface, which the stock vendor's sensor HAL uses.
