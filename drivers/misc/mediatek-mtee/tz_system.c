@@ -312,6 +312,15 @@ static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 	preempt_enable();
 }
 
+/*
+ * The defaults below are the settings the onyx TEE (Fire OS 7, 4.14 ABI)
+ * works with on this kernel: REE and parameter buffers on the task stack,
+ * passed at their legacy VAs, REE services served from the shadow page
+ * (second memory-region of the mediatek,mtee node), IRQ-context calls via
+ * the high page, and four call workers (docs/PORTING_PLAN.md, tests 161 to
+ * 391, where they were passed on the command line). The parameters stay
+ * for diagnosis; the checks in tz_service_call() refuse inconsistent sets.
+ */
 static bool vmalloc_buffers;
 module_param(vmalloc_buffers, bool, 0444);
 MODULE_PARM_DESC(vmalloc_buffers, "Diagnostic: use mapped vmalloc SMC buffers (native VA only)");
@@ -320,7 +329,7 @@ static bool alias_buffers;
 module_param(alias_buffers, bool, 0444);
 MODULE_PARM_DESC(alias_buffers, "Diagnostic: owned legacy VA mapping for SYS_INIT buffers");
 
-static bool stack_ree;
+static bool stack_ree = true;
 module_param(stack_ree, bool, 0444);
 MODULE_PARM_DESC(stack_ree, "Diagnostic: REE buffer on the current task stack (native VA only)");
 
@@ -328,23 +337,23 @@ static unsigned int stack_ree_bias = 8;
 module_param(stack_ree_bias, uint, 0444);
 MODULE_PARM_DESC(stack_ree_bias, "Diagnostic: 0 or 8 byte REE offset in an aligned task-stack allocation");
 
-static bool stack_params;
+static bool stack_params = true;
 module_param(stack_params, bool, 0444);
 MODULE_PARM_DESC(stack_params, "Diagnostic: parameter array on current task stack (native VA only)");
 
-static bool legacy_stack_va;
+static bool legacy_stack_va = true;
 module_param(legacy_stack_va, bool, 0444);
 MODULE_PARM_DESC(legacy_stack_va, "Diagnostic: encode actual stack-buffer PA as legacy VA (does not create mappings)");
 
-static bool stack_mem_payloads;
+static bool stack_mem_payloads = true;
 module_param(stack_mem_payloads, bool, 0444);
 MODULE_PARM_DESC(stack_mem_payloads, "Diagnostic: bounded 128-byte MEM payloads on the aliased task stack");
 
-static bool legacy_params_only;
+static bool legacy_params_only = true;
 module_param(legacy_params_only, bool, 0444);
 MODULE_PARM_DESC(legacy_params_only, "Diagnostic: legacy parameter/UUID alias with native REE address");
 
-static bool map_legacy_stack;
+static bool map_legacy_stack = true;
 module_param(map_legacy_stack, bool, 0444);
 MODULE_PARM_DESC(map_legacy_stack, "Diagnostic: pin/map the shared stack page at its legacy VA (requires legacy_stack_va)");
 
@@ -770,12 +779,12 @@ static void mtee_trace_ree_shadow(const char *when, unsigned int step,
  * memory-region of the mediatek,mtee node, reserved so that nothing else
  * uses it.
  */
-static bool shadow_ree;
+static bool shadow_ree = true;
 module_param(shadow_ree, bool, 0444);
 MODULE_PARM_DESC(shadow_ree, "Diagnostic: serve REE services from the legacy-formula PA of the native stack REE buffer");
 
 /* See mtee_call_workers_start() below. */
-static unsigned int shadow_workers;
+static unsigned int shadow_workers = 4;
 module_param(shadow_workers, uint, 0444);
 MODULE_PARM_DESC(shadow_workers, "Run task-context calls whose stack is outside the REE shadow on this many boot-time threads (requires shadow_ree)");
 static int mtee_call_workers_start(void);
@@ -960,7 +969,7 @@ static u32 mtee_call_on_worker(u32 handle, u32 op, u32 arg1, struct tz_call_buf 
  * context beforehand) and its REE buffer on the IRQ stack, served at the
  * TEE's legacy-formula page as with shadow_ree. MEM parameters are refused.
  */
-static bool irq_shadow;
+static bool irq_shadow = true;
 module_param(irq_shadow, bool, 0444);
 MODULE_PARM_DESC(irq_shadow, "Diagnostic: SMCs from IRQ context via the high page and the REE shadow (requires shadow_ree)");
 
@@ -1640,7 +1649,7 @@ int KREE_InitTZ(void)
 }
 
 
-static bool stack_uuid;
+static bool stack_uuid = true;
 module_param(stack_uuid, bool, 0444);
 MODULE_PARM_DESC(stack_uuid, "Diagnostic: bounded session UUID on task stack (requires stack buffers)");
 

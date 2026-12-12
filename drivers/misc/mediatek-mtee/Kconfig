@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 config MTK_MTEE
-	tristate "MediaTek in-house TEE (MTEE/KREE) client"
+	bool "MediaTek in-house TEE (MTEE/KREE) client"
 	depends on ARM64 && OF
 	help
 	  Client for MediaTek's in-house trusted execution environment
@@ -8,8 +8,9 @@ config MTK_MTEE
 	  keymaster and gatekeeper HALs use. Ported from the MT8168 vendor
 	  kernel (drivers/misc/mediatek/mtee).
 
-	  To compile this driver as a module, choose M here: the module will
-	  be called mtk-mtee.
+	  Built in only: it maps the TEE's buffers with vmap_pages_range()
+	  and maintains their cache lines with dcache_clean_inval_poc(),
+	  which are not exported to modules.
 
 config MTK_MTEE_EARLY_DIAGNOSTIC
 	bool "Diagnose built-in MTEE initialisation with a watchdog guard"
