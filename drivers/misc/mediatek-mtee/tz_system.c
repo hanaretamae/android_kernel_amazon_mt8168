@@ -27,6 +27,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/semaphore.h>
 #include <linux/bitops.h>
+#include <asm/cacheflush.h>
 #include <linux/vmalloc.h>
 #include <linux/delay.h>
 #include <linux/kthread.h>
@@ -474,6 +475,30 @@ static bool high_ree;
 module_param(high_ree, bool, 0444);
 MODULE_PARM_DESC(high_ree, "Diagnostic: REE buffer in the reserved high page at its legacy VA (requires legacy_params_only)");
 
+/*
+ * Diagnostic: keep the high REE slot coherent with memory around each SMC,
+ * in case the TEE maps normal-world memory non-cacheable: write back and
+ * drop the kernel's lines before entering the TEE, drop them again before
+ * the kernel reads what the TEE wrote.
+ */
+static bool high_ree_flush;
+module_param(high_ree_flush, bool, 0444);
+MODULE_PARM_DESC(high_ree_flush, "Diagnostic: clean/invalidate the high REE slot to PoC around each SMC");
+
+static void mtee_high_ree_to_tee(const void *slot)
+{
+	unsigned long start = (unsigned long)slot;
+
+	dcache_clean_inval_poc(start, start + REE_SERVICE_BUFFER_SIZE);
+}
+
+static void mtee_high_ree_from_tee(const void *slot)
+{
+	unsigned long start = (unsigned long)slot;
+
+	dcache_inval_poc(start, start + REE_SERVICE_BUFFER_SIZE);
+}
+
 static DEFINE_MUTEX(mtee_high_ree_setup_lock);
 static DEFINE_SPINLOCK(mtee_high_ree_lock);
 static struct semaphore mtee_high_ree_free =
@@ -721,6 +746,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		ree_buffer = mtee_high_ree_get(&high_slot);
 		high_held = true;
 		memset(ree_buffer, 0, REE_SERVICE_BUFFER_SIZE);
+		if (high_ree_flush)
+			mtee_high_ree_to_tee(ree_buffer);
 		ree_address = (unsigned long)(virt_to_phys(ree_buffer) + MTEE_LEGACY_VA_OFFSET);
 		if (trace_smc)
 			pr_info("mtee-high-ree: handle=%x op=%x slot=%u ree=%lx\n",
@@ -737,6 +764,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		      param_address, ree_address,
 		      0, 0, &res);
 	for (;;) {
+		if (high_held && high_ree_flush)
+			mtee_high_ree_from_tee(ree_buffer);
 		if (alias)
 			mtee_alias_sync(alias);
 		if (trace_smc && step < 8)
@@ -763,6 +792,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		reply = tz_ree_service(res.a2, (u8 *)ree_buffer);
 		if (trace_ree_shadow && step < 8)
 			mtee_trace_ree_shadow("reply", step, ree_address, ree_buffer);
+		if (high_held && high_ree_flush)
+			mtee_high_ree_to_tee(ree_buffer);
 		if (alias)
 			mtee_alias_sync(alias);
 		mtee_smc(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
