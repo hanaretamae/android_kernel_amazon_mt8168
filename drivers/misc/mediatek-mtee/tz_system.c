@@ -14,6 +14,7 @@
 
 #include <linux/module.h>
 #include "tz_linear_stack.h"
+#include "tz_smc_alias.h"
 #include <linux/smp.h>
 #include <linux/arm-smccc.h>
 #include <linux/irqflags.h>
@@ -269,6 +270,10 @@ static bool vmalloc_buffers;
 module_param(vmalloc_buffers, bool, 0444);
 MODULE_PARM_DESC(vmalloc_buffers, "Diagnostic: use mapped vmalloc SMC buffers (native VA only)");
 
+static bool alias_buffers;
+module_param(alias_buffers, bool, 0444);
+MODULE_PARM_DESC(alias_buffers, "Diagnostic: owned legacy VA mapping for SYS_INIT buffers");
+
 static unsigned long mtee_smc_address(const void *buffer)
 {
 	if (!tee_va_offset && !physical_buffers)
@@ -277,7 +282,7 @@ static unsigned long mtee_smc_address(const void *buffer)
 }
 
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
-			   struct tz_call_buf *buf)
+			   struct tz_call_buf *buf, const struct mtee_smc_alias *alias)
 {
 	struct arm_smccc_res res;
 	unsigned long reply;
@@ -285,13 +290,24 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	unsigned long param_address = mtee_smc_address(buf->param);
 	unsigned long ree_address = mtee_smc_address(buf->ree);
 
+	if (alias) {
+		param_address = (unsigned long)alias->address + offsetof(struct tz_call_buf, param);
+		ree_address = (unsigned long)alias->address + offsetof(struct tz_call_buf, ree);
+		pr_info("mtee-alias: SMC normal=%lx mapped=%lx same_page=%d\n",
+			(unsigned long)buf, (unsigned long)alias->address,
+			vmalloc_to_page(alias->address) == alias->page);
+	}
 	if (trace_smc)
 		pr_info("mtee-smc: handle=%x op=%x param=%lx ree=%lx offset=%lx vmalloc=%u\n",
 			handle, op, param_address, ree_address, tee_va_offset, vmalloc_buffers);
+	if (alias)
+		mtee_alias_sync(alias);
 	mtee_smc(SMC_MTEE_SERVICE_CALL, handle, op, arg1,
 		      param_address, ree_address,
 		      0, 0, &res);
 	for (;;) {
+		if (alias)
+			mtee_alias_sync(alias);
 		if (trace_smc && step < 8)
 			pr_info("mtee-smc: step=%u x0=%lx x1=%lx x2=%lx x3=%lx\n",
 				step, res.a0, res.a1, res.a2, res.a3);
@@ -306,6 +322,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		 * SMCCC wrapper reloads inputs immediately before SMC.
 		 */
 		reply = tz_ree_service(res.a2, (u8 *)buf->ree);
+		if (alias)
+			mtee_alias_sync(alias);
 		mtee_smc(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
 			      param_address, ree_address, 0, 0, &res);
 		step++;
@@ -321,14 +339,28 @@ int KREE_TeeServiceCallNoCheck(KREE_SESSION_HANDLE handle,
 					union MTEEC_PARAM param[4])
 {
 	struct tz_call_buf *buf;
+	struct mtee_smc_alias alias = {};
 	int ret;
 	bool use_vmalloc = vmalloc_buffers;
+	bool use_alias = alias_buffers && handle == MTEE_SESSION_HANDLE_SYSTEM &&
+		command == TZCMD_SYS_INIT;
+
+	if (use_alias && (use_vmalloc || tee_va_offset || physical_buffers || !in_task()))
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 
 	/* vmalloc is a diagnostic for task context with native addresses only. */
 	if (use_vmalloc && (!in_task() || tee_va_offset || physical_buffers))
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	/* TZCMD_SYS_IRQ comes from the interrupt handler. */
-	if (use_vmalloc)
+	if (use_alias) {
+		ret = mtee_alias_alloc(&alias, sizeof(*buf));
+		if (ret) {
+			pr_warn("mtee-alias: allocation rejected before SMC: %d\n", ret);
+			return ret == -ENOMEM ? TZ_RESULT_ERROR_OUT_OF_MEMORY :
+				TZ_RESULT_ERROR_NOT_SUPPORTED;
+		}
+		buf = alias.normal;
+	} else if (use_vmalloc)
 		buf = vzalloc(sizeof(*buf));
 	else
 		buf = kzalloc(sizeof(*buf), in_task() ? GFP_KERNEL : GFP_ATOMIC);
@@ -336,10 +368,12 @@ int KREE_TeeServiceCallNoCheck(KREE_SESSION_HANDLE handle,
 		return TZ_RESULT_ERROR_OUT_OF_MEMORY;
 	memcpy(buf->param, param, sizeof(buf->param));
 
-	ret = (int)tz_service_call(handle, command, paramTypes, buf);
+	ret = (int)tz_service_call(handle, command, paramTypes, buf, use_alias ? &alias : NULL);
 
 	memcpy(param, buf->param, sizeof(buf->param));
-	if (use_vmalloc)
+	if (use_alias)
+		mtee_alias_free(&alias);
+	else if (use_vmalloc)
 		vfree(buf);
 	else
 		kfree(buf);
