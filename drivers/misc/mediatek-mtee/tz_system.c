@@ -312,6 +312,10 @@ static bool alias_buffers;
 module_param(alias_buffers, bool, 0444);
 MODULE_PARM_DESC(alias_buffers, "Diagnostic: owned legacy VA mapping for SYS_INIT buffers");
 
+static bool stack_ree;
+module_param(stack_ree, bool, 0444);
+MODULE_PARM_DESC(stack_ree, "Diagnostic: REE buffer on the current task stack (native VA only)");
+
 static unsigned long mtee_smc_address(const void *buffer)
 {
 	if (!tee_va_offset && !physical_buffers)
@@ -322,12 +326,22 @@ static unsigned long mtee_smc_address(const void *buffer)
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			   struct tz_call_buf *buf, const struct mtee_smc_alias *alias)
 {
+	u64 ree_stack[REE_SERVICE_BUFFER_SIZE / sizeof(u64)];
+	u64 *ree_buffer = buf->ree;
 	struct arm_smccc_res res;
 	unsigned long reply;
 	unsigned int step = 0;
 	unsigned long param_address = mtee_smc_address(buf->param);
 	unsigned long ree_address = mtee_smc_address(buf->ree);
 
+	if (stack_ree) {
+		/* Never feed a vmapped stack to virt_to_phys or an alias offset. */
+		if (alias || tee_va_offset || physical_buffers || !in_task())
+			return TZ_RESULT_ERROR_BAD_PARAMETERS;
+		memset(ree_stack, 0, sizeof(ree_stack));
+		ree_buffer = ree_stack;
+		ree_address = (unsigned long)ree_buffer;
+	}
 	if (alias) {
 		param_address = (unsigned long)alias->address + offsetof(struct tz_call_buf, param);
 		ree_address = (unsigned long)alias->address + offsetof(struct tz_call_buf, ree);
@@ -359,7 +373,7 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		 * the REE callback, which can clobber x0-x17. The kernel's
 		 * SMCCC wrapper reloads inputs immediately before SMC.
 		 */
-		reply = tz_ree_service(res.a2, (u8 *)buf->ree);
+		reply = tz_ree_service(res.a2, (u8 *)ree_buffer);
 		if (alias)
 			mtee_alias_sync(alias);
 		mtee_smc(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
