@@ -720,6 +720,10 @@ int KREE_InitTZ(void)
 }
 
 
+static bool stack_uuid;
+module_param(stack_uuid, bool, 0444);
+MODULE_PARM_DESC(stack_uuid, "Diagnostic: bounded session UUID on task stack (requires stack buffers)");
+
 int KREE_CreateSession(const char *ta_uuid, KREE_SESSION_HANDLE *pHandle)
 {
 	uint32_t paramTypes;
@@ -733,7 +737,26 @@ int KREE_CreateSession(const char *ta_uuid, KREE_SESSION_HANDLE *pHandle)
 	param[0].mem.size = strlen(ta_uuid) + 1;
 	paramTypes = TZ_ParamTypes2(TZPT_MEM_INPUT, TZPT_VALUE_OUTPUT);
 
-	ret = KREE_TeeServiceCall(
+	if (stack_uuid) {
+		char uuid[128];
+		size_t length;
+
+		if (!stack_ree || !stack_params || !in_task() ||
+		    tee_va_offset || physical_buffers || alias_buffers)
+			return TZ_RESULT_ERROR_BAD_PARAMETERS;
+		length = strnlen(ta_uuid, sizeof(uuid));
+		if (length == sizeof(uuid))
+			return TZ_RESULT_ERROR_BAD_PARAMETERS;
+		/* NoCheck is synchronous: keep UUID alive through every callback. */
+		memcpy(uuid, ta_uuid, length + 1);
+		memset(param, 0, sizeof(param));
+		param[0].mem.buffer = uuid;
+		param[0].mem.size = length + 1;
+		ret = KREE_TeeServiceCallNoCheck(
+			(KREE_SESSION_HANDLE) MTEE_SESSION_HANDLE_SYSTEM,
+			TZCMD_SYS_SESSION_CREATE, paramTypes, param);
+	} else
+		ret = KREE_TeeServiceCall(
 			(KREE_SESSION_HANDLE) MTEE_SESSION_HANDLE_SYSTEM,
 			TZCMD_SYS_SESSION_CREATE, paramTypes, param);
 
