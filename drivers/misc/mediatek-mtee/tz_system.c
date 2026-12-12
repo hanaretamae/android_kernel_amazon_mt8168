@@ -32,6 +32,9 @@
 #include <linux/delay.h>
 #include <linux/kthread.h>
 #include <linux/uaccess.h>
+#include <linux/completion.h>
+#include <linux/sched/task_stack.h>
+#include <linux/wait.h>
 
 #include "tz_cross/trustzone.h"
 #include "tz_cross/ta_system.h"
@@ -771,6 +774,12 @@ static bool shadow_ree;
 module_param(shadow_ree, bool, 0444);
 MODULE_PARM_DESC(shadow_ree, "Diagnostic: serve REE services from the legacy-formula PA of the native stack REE buffer");
 
+/* See mtee_call_workers_start() below. */
+static unsigned int shadow_workers;
+module_param(shadow_workers, uint, 0444);
+MODULE_PARM_DESC(shadow_workers, "Run task-context calls whose stack is outside the REE shadow on this many boot-time threads (requires shadow_ree)");
+static int mtee_call_workers_start(void);
+
 static DEFINE_MUTEX(mtee_shadow_setup_lock);
 static phys_addr_t mtee_shadow_base, mtee_shadow_size;
 
@@ -800,6 +809,11 @@ static int mtee_shadow_setup(void)
 	}
 	mtee_shadow_base = rmem->base;
 	mtee_shadow_size = rmem->size;
+	if (shadow_workers && mtee_call_workers_start()) {
+		mtee_shadow_size = 0;
+		ret = -ENOMEM;
+		goto out;
+	}
 	pr_info("mtee-shadow-ree: region pa=%llx size=%llx\n",
 		(unsigned long long)rmem->base, (unsigned long long)rmem->size);
 out:
@@ -817,6 +831,126 @@ static u64 *mtee_shadow_buffer(unsigned long ree_address)
 	    physical + REE_SERVICE_BUFFER_SIZE > mtee_shadow_base + mtee_shadow_size)
 		return NULL;
 	return (u64 *)shadow;
+}
+
+/*
+ * shadow_ree serves the REE buffer at the legacy-formula PA of the caller's
+ * vmapped stack, which must fall in the reserved shadow region. Stacks
+ * vmapped at boot do (tests 156, 157); later ones, e.g. Android's HAL
+ * threads, may not. With shadow_workers=N, N kernel threads are started at
+ * the first call (at boot), their stacks are checked to lie in the region,
+ * and task-context calls from any other stack run on one of them.
+ */
+#define MTEE_SHADOW_WORKERS_MAX 8
+
+struct mtee_call_request {
+	struct list_head node;
+	u32 handle, op, arg1, result;
+	struct tz_call_buf *buf;
+	const struct mtee_smc_alias *alias;
+	struct completion done;
+};
+
+static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
+			   struct tz_call_buf *buf, const struct mtee_smc_alias *alias);
+
+static LIST_HEAD(mtee_call_queue);
+static DEFINE_SPINLOCK(mtee_call_lock);
+static DECLARE_WAIT_QUEUE_HEAD(mtee_call_wait);
+static struct task_struct *mtee_call_workers[MTEE_SHADOW_WORKERS_MAX];
+static unsigned int mtee_call_worker_count;
+static atomic_t mtee_call_forwarded = ATOMIC_INIT(0);
+
+static bool mtee_stack_in_shadow(struct task_struct *task)
+{
+	unsigned long low = (unsigned long)task_stack_page(task);
+	unsigned long address;
+
+	/* Every REE_SERVICE_BUFFER_SIZE-aligned buffer on the stack. */
+	for (address = low; address < low + THREAD_SIZE; address += REE_SERVICE_BUFFER_SIZE)
+		if (!mtee_shadow_buffer(address))
+			return false;
+	return true;
+}
+
+static bool mtee_is_call_worker(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < mtee_call_worker_count; i++)
+		if (mtee_call_workers[i] == current)
+			return true;
+	return false;
+}
+
+static int mtee_call_worker(void *unused)
+{
+	for (;;) {
+		struct mtee_call_request *req;
+
+		/* Kernel threads ignore signals; interruptible avoids hung-task reports. */
+		wait_event_interruptible(mtee_call_wait, !list_empty(&mtee_call_queue));
+		spin_lock(&mtee_call_lock);
+		req = list_first_entry_or_null(&mtee_call_queue, struct mtee_call_request, node);
+		if (req)
+			list_del(&req->node);
+		spin_unlock(&mtee_call_lock);
+		if (!req)
+			continue;
+		req->result = tz_service_call(req->handle, req->op, req->arg1, req->buf, req->alias);
+		complete(&req->done);
+	}
+	return 0;
+}
+
+/* Called with mtee_shadow_setup_lock held, once the region is known. */
+static int mtee_call_workers_start(void)
+{
+	unsigned int i, wanted = min_t(unsigned int, shadow_workers, MTEE_SHADOW_WORKERS_MAX);
+
+	for (i = 0; i < wanted; i++) {
+		struct task_struct *task = kthread_create(mtee_call_worker, NULL, "mtee-call/%u", i);
+
+		if (IS_ERR(task))
+			break;
+		if (!mtee_stack_in_shadow(task)) {
+			/* Never woken: it stays parked in TASK_UNINTERRUPTIBLE before running. */
+			pr_warn("mtee-shadow-ree: worker %u stack %px outside the shadow\n",
+				i, task_stack_page(task));
+			kthread_stop(task);
+			break;
+		}
+		mtee_call_workers[mtee_call_worker_count++] = task;
+		wake_up_process(task);
+	}
+	pr_info("mtee-shadow-ree: %u of %u call workers\n", mtee_call_worker_count, wanted);
+	return mtee_call_worker_count ? 0 : -ENOMEM;
+}
+
+static bool mtee_call_needs_worker(void)
+{
+	return shadow_workers && in_task() && !mtee_is_call_worker() &&
+		!mtee_stack_in_shadow(current);
+}
+
+static u32 mtee_call_on_worker(u32 handle, u32 op, u32 arg1, struct tz_call_buf *buf,
+			       const struct mtee_smc_alias *alias)
+{
+	struct mtee_call_request req = {
+		.handle = handle, .op = op, .arg1 = arg1, .buf = buf, .alias = alias,
+	};
+
+	init_completion(&req.done);
+	/* Logged without trace_smc: Android makes too many calls to trace them all. */
+	if (atomic_inc_return(&mtee_call_forwarded) <= 8)
+		pr_info("mtee-shadow-ree: forwarding handle=%x op=%x from %s stack %px\n",
+			handle, op, current->comm, task_stack_page(current));
+	spin_lock(&mtee_call_lock);
+	list_add_tail(&req.node, &mtee_call_queue);
+	spin_unlock(&mtee_call_lock);
+	wake_up(&mtee_call_wait);
+	wait_for_completion(&req.done);
+	return req.result;
 }
 
 /*
@@ -965,6 +1099,10 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (shadow_ree && mtee_shadow_setup())
 		return TZ_RESULT_ERROR_NOT_SUPPORTED;
+	if (shadow_workers && !shadow_ree)
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
+	if (mtee_call_needs_worker())
+		return mtee_call_on_worker(handle, op, arg1, buf, alias);
 	if (alias_smc_stack && !high_ree)
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (high_ree && !legacy_params_only)
