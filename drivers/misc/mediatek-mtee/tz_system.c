@@ -541,6 +541,48 @@ static void mtee_high_ree_put(unsigned int slot)
 	up(&mtee_high_ree_free);
 }
 
+/*
+ * Diagnostic, read only: the TEE seems to turn the REE buffer address into a
+ * physical one with the 4.14 linear formula. Show the 128 bytes at that
+ * physical address (through the 6.18 linear map) so the log tells what the
+ * TEE found there and what it wrote, next to the kernel's own buffer.
+ */
+static bool trace_ree_shadow;
+module_param(trace_ree_shadow, bool, 0444);
+MODULE_PARM_DESC(trace_ree_shadow, "Diagnostic: log the REE buffer at its legacy-formula physical address");
+
+static const u8 *mtee_ree_shadow(unsigned long ree_address, phys_addr_t *physical)
+{
+	u64 pa = (u64)ree_address - MTEE_LEGACY_VA_OFFSET;
+
+	if (pa < 0x40000000ULL || pa > MTEE_HIGH_REE_END_PA - REE_SERVICE_BUFFER_SIZE ||
+	    PHYS_PFN(pa) != PHYS_PFN(pa + REE_SERVICE_BUFFER_SIZE - 1) ||
+	    !pfn_valid(PHYS_PFN(pa)))
+		return NULL;
+	*physical = pa;
+	return phys_to_virt(pa);
+}
+
+static void mtee_trace_ree_shadow(const char *when, unsigned int step,
+				  unsigned long ree_address, const void *kernel)
+{
+	phys_addr_t physical;
+	const u8 *shadow = mtee_ree_shadow(ree_address, &physical);
+
+	if (!shadow) {
+		pr_info("mtee-shadow: %s step=%u ree=%lx unresolved\n", when, step, ree_address);
+		return;
+	}
+	pr_info("mtee-shadow: %s step=%u pa=%llx same=%d\n", when, step,
+		(unsigned long long)physical, shadow == kernel);
+	pr_info("mtee-shadow: tee0 %64phN\n", shadow);
+	pr_info("mtee-shadow: tee1 %64phN\n", shadow + 64);
+	if (shadow != kernel) {
+		pr_info("mtee-shadow: ree0 %64phN\n", kernel);
+		pr_info("mtee-shadow: ree1 %64phN\n", (const u8 *)kernel + 64);
+	}
+}
+
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			   struct tz_call_buf *buf, const struct mtee_smc_alias *alias)
 {
@@ -689,6 +731,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			handle, op, param_address, ree_address, tee_va_offset, vmalloc_buffers);
 	if (alias)
 		mtee_alias_sync(alias);
+	if (trace_ree_shadow)
+		mtee_trace_ree_shadow("before", 0, ree_address, ree_buffer);
 	mtee_smc(SMC_MTEE_SERVICE_CALL, handle, op, arg1,
 		      param_address, ree_address,
 		      0, 0, &res);
@@ -703,6 +747,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			result = TZ_RESULT_ERROR_NOT_SUPPORTED;
 			break;
 		}
+		if (trace_ree_shadow && !res.a1)
+			mtee_trace_ree_shadow("done", step, ree_address, ree_buffer);
 		if (!res.a1) {
 			result = res.a3;
 			break;
@@ -712,7 +758,11 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		 * the REE callback, which can clobber x0-x17. The kernel's
 		 * SMCCC wrapper reloads inputs immediately before SMC.
 		 */
+		if (trace_ree_shadow && step < 8)
+			mtee_trace_ree_shadow("service", step, ree_address, ree_buffer);
 		reply = tz_ree_service(res.a2, (u8 *)ree_buffer);
+		if (trace_ree_shadow && step < 8)
+			mtee_trace_ree_shadow("reply", step, ree_address, ree_buffer);
 		if (alias)
 			mtee_alias_sync(alias);
 		mtee_smc(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
