@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/preempt.h>
 #include <linux/sched.h>
+#include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <asm/cacheflush.h>
 #include <asm/memory.h>
@@ -145,6 +146,63 @@ fail:
 	return ret;
 }
 
+/*
+ * Map count physically contiguous pages, owned by the caller, at their
+ * legacy VA (PA + offset). The alias takes no reference: free the alias
+ * before the pages.
+ */
+int mtee_alias_map_contig(struct mtee_smc_alias *alias, struct page *first,
+			  unsigned int count)
+{
+	const unsigned long offset = 0xffffffbfc0000000UL;
+	unsigned long address, size = (unsigned long)count << PAGE_SHIFT;
+	struct page **pages;
+	unsigned int i;
+	int ret;
+
+	*alias = (struct mtee_smc_alias) {};
+	if (!in_task() || !preemptible() || irqs_disabled() ||
+	    VA_BITS != 39 || PAGE_SIZE != 4096 || IS_ENABLED(CONFIG_KASAN))
+		return -EOPNOTSUPP;
+	if (!first || !count)
+		return -EINVAL;
+	address = (unsigned long)page_to_phys(first) + offset;
+	/* Stay in the module VA window, with the guard page after the range. */
+	if (address < MODULES_VADDR || address + size > MODULES_END - PAGE_SIZE)
+		return -ERANGE;
+	pages = kmalloc_array(count, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return -ENOMEM;
+	for (i = 0; i < count; i++)
+		pages[i] = first + i;	/* one allocation: one memmap run */
+	/* Never replace an existing mapping. */
+	alias->area = __get_vm_area_caller(size, VM_MAP, address,
+			address + size + PAGE_SIZE, (const void *)_RET_IP_);
+	if (!alias->area) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	if ((unsigned long)alias->area->addr != address) {
+		ret = -EADDRNOTAVAIL;
+		goto fail;
+	}
+	ret = vmap_pages_range(address, address + size, PAGE_KERNEL, pages, PAGE_SHIFT);
+	if (ret)
+		goto fail;
+	if (vmalloc_to_page((void *)address) != first ||
+	    vmalloc_to_page((void *)(address + size - PAGE_SIZE)) != pages[count - 1]) {
+		ret = -EFAULT;
+		goto fail;
+	}
+	kfree(pages);
+	alias->address = (void *)address;
+	return 0;
+fail:
+	kfree(pages);
+	mtee_alias_free(alias);
+	return ret;
+}
+
 void mtee_alias_sync(const struct mtee_smc_alias *alias)
 {
 	if (alias->normal)
@@ -163,6 +221,14 @@ int mtee_alias_map_existing(struct mtee_smc_alias *alias, struct page *page)
 {
 	*alias = (struct mtee_smc_alias) {};
 	(void)page;
+	return -EOPNOTSUPP;
+}
+int mtee_alias_map_contig(struct mtee_smc_alias *alias, struct page *first,
+			  unsigned int count)
+{
+	*alias = (struct mtee_smc_alias) {};
+	(void)first;
+	(void)count;
 	return -EOPNOTSUPP;
 }
 void mtee_alias_free(struct mtee_smc_alias *alias)

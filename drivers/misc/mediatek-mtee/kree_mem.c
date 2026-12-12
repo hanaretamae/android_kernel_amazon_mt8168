@@ -153,6 +153,9 @@ int kree_register_sharedmem(KREE_SESSION_HANDLE session,
 							TZPT_VALUE_OUTPUT),
 					p);
 	if (ret != TZ_RESULT_SUCCESS) {
+		pr_info("kree_register_sharedmem: ret=%x size=%u pages=%llu list=%u tag=%u\n",
+			ret, size, map_p ? *(uint64_t *)map_p : 0ULL, p[1].mem.size,
+			p[2].mem.size);
 		*mem_handle = 0;
 		return ret;
 	}

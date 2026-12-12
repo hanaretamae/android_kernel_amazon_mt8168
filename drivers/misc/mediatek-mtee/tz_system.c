@@ -25,6 +25,7 @@
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/sizes.h>
 #include <linux/semaphore.h>
 #include <linux/bitops.h>
 #include <asm/cacheflush.h>
@@ -1077,6 +1078,149 @@ static u32 mtee_irq_service_call(u32 handle, u32 op, u32 arg1, struct tz_call_bu
 	return result;
 }
 
+/*
+ * MEM payloads larger than the stack bounce (MTEE_STACK_MEM_CAPACITY), such
+ * as the page list of a shared memory registration ((pages + 1) * 8 bytes:
+ * 264 bytes for the 128 KiB output buffer of the Gatekeeper HAL, tests 344
+ * and 413-415), go through the third memory-region of the mediatek,mtee
+ * node: reserved RAM whose legacy VA (PA + MTEE_LEGACY_VA_OFFSET) lies in
+ * the module VA window, mapped there once, as the stack page is for each
+ * call. The TEE resolves that VA with the legacy formula to the region.
+ * One call at a time uses it.
+ */
+static bool big_mem_payloads = true;
+module_param(big_mem_payloads, bool, 0444);
+MODULE_PARM_DESC(big_mem_payloads, "MEM payloads above the stack bounce in the third memory-region at its legacy VA (requires stack_mem_payloads and map_legacy_stack)");
+
+static DEFINE_MUTEX(mtee_mem_big_setup_lock);
+/* Held by one call from its first large payload until mtee_mem_big_finish_all. */
+static DEFINE_MUTEX(mtee_mem_big_lock);
+static struct mtee_smc_alias mtee_mem_big_alias;
+static phys_addr_t mtee_mem_big_base;
+static u32 mtee_mem_big_size;
+static u8 *mtee_mem_big_kernel;
+static atomic_t mtee_mem_big_logged = ATOMIC_INIT(0);
+
+struct mtee_mem_big {
+	void *original;
+	u32 offset;
+	u32 size;
+	u32 type;
+	bool used;
+};
+
+static int mtee_mem_big_setup(void)
+{
+	struct device_node *node, *region = NULL;
+	struct reserved_mem *rmem = NULL;
+	int ret = 0;
+
+	if (smp_load_acquire(&mtee_mem_big_kernel))
+		return 0;
+	mutex_lock(&mtee_mem_big_setup_lock);
+	if (mtee_mem_big_kernel)
+		goto out;
+	node = of_find_compatible_node(NULL, NULL, "mediatek,mtee");
+	if (node)
+		region = of_parse_phandle(node, "memory-region", 2);
+	of_node_put(node);
+	if (region)
+		rmem = of_reserved_mem_lookup(region);
+	of_node_put(region);
+	if (!rmem || !rmem->size || !PAGE_ALIGNED(rmem->base) ||
+	    !PAGE_ALIGNED(rmem->size) || rmem->size > SZ_1M ||
+	    rmem->base < 0x40000000ULL || !pfn_valid(PHYS_PFN(rmem->base)) ||
+	    !pfn_valid(PHYS_PFN(rmem->base + rmem->size - 1))) {
+		pr_info("mtee-mem-big: no usable memory-region 2\n");
+		ret = -ENODEV;
+		goto out;
+	}
+	ret = mtee_alias_map_contig(&mtee_mem_big_alias, pfn_to_page(PHYS_PFN(rmem->base)),
+				    rmem->size >> PAGE_SHIFT);
+	if (ret) {
+		pr_warn("mtee-mem-big: legacy VA of %pa not mapped: %d\n", &rmem->base, ret);
+		goto out;
+	}
+	mtee_mem_big_base = rmem->base;
+	mtee_mem_big_size = rmem->size;
+	smp_store_release(&mtee_mem_big_kernel, (u8 *)phys_to_virt(rmem->base));
+	pr_info("mtee-mem-big: region pa=%llx size=%x va=%lx\n",
+		(unsigned long long)rmem->base, mtee_mem_big_size,
+		(unsigned long)mtee_mem_big_alias.address);
+out:
+	mutex_unlock(&mtee_mem_big_setup_lock);
+	return ret;
+}
+
+/* Copy a payload into the region after *offset; the call holds the region. */
+static u32 mtee_mem_big_prepare(union MTEEC_PARAM *param, u32 type,
+				struct mtee_mem_big *big, u32 *offset, bool *locked)
+{
+	u32 size = param->mem.size, at = ALIGN(*offset, 64);
+	u32 ret = TZ_RESULT_SUCCESS;
+	u8 *kernel;
+
+	big->used = false;
+	if (!param->mem.buffer)
+		ret = TZ_RESULT_ERROR_BAD_PARAMETERS;
+	else if (mtee_mem_big_setup())
+		ret = TZ_RESULT_ERROR_NOT_SUPPORTED;
+	else if (at > mtee_mem_big_size || size > mtee_mem_big_size - at)
+		ret = TZ_RESULT_ERROR_OUT_OF_MEMORY;
+	if (ret == TZ_RESULT_SUCCESS) {
+		if (!*locked) {
+			mutex_lock(&mtee_mem_big_lock);
+			*locked = true;
+		}
+		kernel = mtee_mem_big_kernel + at;
+		if (type != TZPT_MEM_OUTPUT)
+			memcpy(kernel, param->mem.buffer, size);
+		else
+			memset(kernel, 0, size);
+		dcache_clean_inval_poc((unsigned long)kernel, (unsigned long)kernel + size);
+		big->original = param->mem.buffer;
+		big->offset = at;
+		big->size = size;
+		big->type = type;
+		big->used = true;
+		*offset = at + size;
+		param->mem.buffer = (void *)(unsigned long)
+			(mtee_mem_big_base + at + MTEE_LEGACY_VA_OFFSET);
+	}
+	if (ret != TZ_RESULT_SUCCESS && atomic_inc_return(&mtee_mem_big_logged) <= 16)
+		pr_warn("mtee-mem-big: bytes=%u type=%u at=%x ret=%x\n", size, type, at, ret);
+	return ret;
+}
+
+static void mtee_mem_big_finish(union MTEEC_PARAM *param, struct mtee_mem_big *big)
+{
+	u8 *kernel;
+	u32 copied;
+
+	if (!big->used)
+		return;
+	kernel = mtee_mem_big_kernel + big->offset;
+	dcache_clean_inval_poc((unsigned long)kernel, (unsigned long)kernel + big->size);
+	copied = min(param->mem.size, big->size);
+	if (copied && big->type != TZPT_MEM_INPUT)
+		memcpy(big->original, kernel, copied);
+	param->mem.buffer = big->original;
+	big->used = false;
+}
+
+static void mtee_mem_big_finish_all(union MTEEC_PARAM *params, struct mtee_mem_big *big,
+				    bool *locked)
+{
+	unsigned int i;
+
+	for (i = 0; i < 4; i++)
+		mtee_mem_big_finish(&params[i], &big[i]);
+	if (*locked) {
+		mutex_unlock(&mtee_mem_big_lock);
+		*locked = false;
+	}
+}
+
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			   struct tz_call_buf *buf, const struct mtee_smc_alias *alias)
 {
@@ -1085,6 +1229,9 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	union MTEEC_PARAM param_stack[4];
 	u8 mem_stack[4][MTEE_STACK_MEM_CAPACITY] __aligned(16);
 	struct mtee_mem_bounce mem_bounce[4] = {};
+	struct mtee_mem_big mem_big[4] = {};
+	u32 big_offset = 0;
+	bool big_locked = false;
 	void *original_mem[4] = {};
 	bool converted_mem[4] = {};
 	unsigned int high_slot = 0;
@@ -1189,12 +1336,30 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			if (type != TZPT_MEM_INPUT && type != TZPT_MEM_OUTPUT &&
 			    type != TZPT_MEM_INOUT)
 				continue;
+			if (stack_mem_payloads && big_mem_payloads && map_legacy_stack &&
+			    param_stack[i].mem.size > MTEE_STACK_MEM_CAPACITY) {
+				u32 prepared = mtee_mem_big_prepare(&param_stack[i], type,
+					&mem_big[i], &big_offset, &big_locked);
+
+				if (prepared) {
+					mtee_mem_big_finish_all(param_stack, mem_big, &big_locked);
+					return prepared;
+				}
+				if (trace_smc)
+					pr_info("mtee-mem: handle=%x op=%x slot=%u big va=%lx bytes=%u\n",
+						handle, op, i,
+						(unsigned long)param_stack[i].mem.buffer,
+						param_stack[i].mem.size);
+				continue;
+			}
 			if (stack_mem_payloads) {
 				u32 prepared = mtee_mem_bounce_prepare(&param_stack[i], type,
 					&mem_bounce[i], mem_stack[i]);
 
-				if (prepared)
+				if (prepared) {
+					mtee_mem_big_finish_all(param_stack, mem_big, &big_locked);
 					return prepared;
+				}
 				/* No address translation/dereference for absent payloads. */
 				if (!param_stack[i].mem.size)
 					continue;
@@ -1204,15 +1369,19 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 					handle, op, i, (unsigned long)param_stack[i].mem.buffer,
 					param_stack[i].mem.size);
 			if (!mtee_diag_phys(param_stack[i].mem.buffer, &physical) ||
-			    physical < 0x40000000ULL || physical >= 0x100000000ULL)
+			    physical < 0x40000000ULL || physical >= 0x100000000ULL) {
+				mtee_mem_big_finish_all(param_stack, mem_big, &big_locked);
 				return TZ_RESULT_ERROR_BAD_PARAMETERS;
+			}
 			if (trace_smc)
 				pr_info("mtee-mem: slot=%u pa=%llx stack_page=%llx\n",
 					i, (unsigned long long)physical,
 					(unsigned long long)stack_page);
 			if (map_legacy_stack && ((physical & PAGE_MASK) != stack_page ||
-			    param_stack[i].mem.size > PAGE_SIZE - offset_in_page(physical)))
+			    param_stack[i].mem.size > PAGE_SIZE - offset_in_page(physical))) {
+				mtee_mem_big_finish_all(param_stack, mem_big, &big_locked);
 				return TZ_RESULT_ERROR_BAD_PARAMETERS;
+			}
 			original_mem[i] = param_stack[i].mem.buffer;
 			converted_mem[i] = true;
 			param_stack[i].mem.buffer = (void *)(unsigned long)
@@ -1222,9 +1391,11 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			int mapped = mtee_alias_map_existing(&borrowed_alias,
 				pfn_to_page(stack_page >> PAGE_SHIFT));
 
-			if (mapped)
+			if (mapped) {
+				mtee_mem_big_finish_all(param_stack, mem_big, &big_locked);
 				return mapped == -ENOMEM ? TZ_RESULT_ERROR_OUT_OF_MEMORY :
 					TZ_RESULT_ERROR_NOT_SUPPORTED;
+			}
 		}
 	}
 	if (high_ree) {
@@ -1315,6 +1486,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			if (converted_mem[i])
 				param_stack[i].mem.buffer = original_mem[i];
 	}
+	/* Before the stack bounce: a big slot holds its own original pointer. */
+	mtee_mem_big_finish_all(param_stack, mem_big, &big_locked);
 	if (stack_mem_payloads) {
 		unsigned int i;
 
