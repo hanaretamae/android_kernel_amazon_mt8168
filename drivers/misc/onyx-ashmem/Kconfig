@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0
+config ONYX_ASHMEM
+	tristate "Android ashmem, C driver of android15-6.6"
+	depends on SHMEM && !ASHMEM
+	help
+	  /dev/ashmem for an Android 9 vendor on a kernel without the Rust
+	  ashmem (CONFIG_ASHMEM needs CONFIG_RUST). Amazon onyx (MT8168).

@@ -6011,6 +6011,8 @@ int shmem_zero_setup(struct vm_area_struct *vma)
 
 	return 0;
 }
+/* For the onyx ashmem module (drivers/misc/onyx-ashmem), as for the C ashmem of android15-6.6. */
+EXPORT_SYMBOL_GPL(shmem_zero_setup);
 
 /**
  * shmem_read_folio_gfp - read into page cache, using specified page allocation flags.
