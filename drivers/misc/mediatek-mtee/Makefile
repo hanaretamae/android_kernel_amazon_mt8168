@@ -7,3 +7,4 @@ ccflags-y += -Wno-missing-prototypes -Wno-missing-declarations
 
 mtk-mtee-y += tz_linear_stack.o tz_stack_call.o
 mtk-mtee-y += tz_smc_alias.o
+mtk-mtee-y += tz_gcpu.o

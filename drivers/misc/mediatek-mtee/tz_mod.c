@@ -51,6 +51,7 @@
 #include "tz_counter.h"
 #include "tz_cross/ta_pm.h"
 #include "tz_ndbg.h"
+#include "tz_gcpu.h"
 
 
 #define MTEE_MOD_TAG "MTEE_MOD"
@@ -1411,6 +1412,9 @@ static int mtee_probe(struct platform_device *pdev)
 
 	/* The entropy feeder (a late_initcall in the vendor kernel). */
 	tz_ndbg_init();
+
+	/* The vendor kernel's GCPU driver (a module_init there). */
+	tz_gcpu_kernel_init_done();
 
 
 
