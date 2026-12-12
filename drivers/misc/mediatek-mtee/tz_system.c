@@ -441,6 +441,10 @@ int KREE_TeeServiceCall(KREE_SESSION_HANDLE handle, uint32_t command,
 	uint32_t tmpTypes;
 	union MTEEC_PARAM param[4];
 
+	if (vmalloc_buffers && (!in_task() || tee_va_offset || physical_buffers))
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
+
+	/* Diagnostic vmalloc mode must also cover nested MEM payloads. */
 	/* Parameter processing. */
 	memset(param, 0, sizeof(param));
 	tmpTypes = paramTypes;
@@ -464,7 +468,7 @@ int KREE_TeeServiceCall(KREE_SESSION_HANDLE handle, uint32_t command,
 		case TZPT_MEM_INOUT:
 			/* Check if point to kernel low memory */
 			param[i] = oparam[i];
-			if (param[i].mem.buffer < (void *)PAGE_OFFSET ||
+			if (vmalloc_buffers || param[i].mem.buffer < (void *)PAGE_OFFSET ||
 			    param[i].mem.buffer >= high_memory) {
 				/* No, we need to copy.... */
 				if (param[i].mem.size > TEE_PARAM_MEM_LIMIT) {
@@ -473,8 +477,9 @@ int KREE_TeeServiceCall(KREE_SESSION_HANDLE handle, uint32_t command,
 					goto error;
 				}
 
-				param[i].mem.buffer = kmalloc(
-						param[i].mem.size, GFP_KERNEL);
+				param[i].mem.buffer = vmalloc_buffers ?
+					vmalloc(param[i].mem.size) :
+					kmalloc(param[i].mem.size, GFP_KERNEL);
 				if (!param[i].mem.buffer) {
 					ret = TZ_RESULT_ERROR_OUT_OF_MEMORY;
 					goto error;
@@ -527,7 +532,10 @@ error:
 					memcpy(oparam[i].mem.buffer,
 						param[i].mem.buffer,
 						param[i].mem.size);
-				kfree(param[i].mem.buffer);
+				if (vmalloc_buffers)
+					vfree(param[i].mem.buffer);
+				else
+					kfree(param[i].mem.buffer);
 			}
 			break;
 
