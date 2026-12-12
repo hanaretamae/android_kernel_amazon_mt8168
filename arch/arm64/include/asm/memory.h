@@ -177,7 +177,12 @@
 #define MT_NORMAL_TAGGED	1
 #define MT_NORMAL_NC		2
 #define MT_DEVICE_nGnRnE	3
+#ifdef CONFIG_MTK_MTEE_LEGACY_ALIAS_MAIR
+/* Keep Normal=0/Tagged=1; slot 4 is a Normal-WB alias for legacy firmware. */
+#define MT_DEVICE_nGnRE		6
+#else
 #define MT_DEVICE_nGnRE		4
+#endif
 
 /*
  * Memory types for Stage-2 translation

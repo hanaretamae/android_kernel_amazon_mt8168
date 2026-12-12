@@ -57,12 +57,19 @@
 #define TCR_MTE_FLAGS 0
 #endif
 
+#ifdef CONFIG_MTK_MTEE_LEGACY_ALIAS_MAIR
+#define MAIR_MTEE_ALIAS_ATTR	MAIR_ATTRIDX(MAIR_ATTR_NORMAL, 4)
+#else
+#define MAIR_MTEE_ALIAS_ATTR	0
+#endif
+
 /*
  * Default MAIR_EL1. MT_NORMAL_TAGGED is initially mapped as Normal memory and
  * changed during mte_cpu_setup to Normal Tagged if the system supports MTE.
  */
 #define MAIR_EL1_SET							\
-	(MAIR_ATTRIDX(MAIR_ATTR_DEVICE_nGnRnE, MT_DEVICE_nGnRnE) |	\
+	(MAIR_MTEE_ALIAS_ATTR |						\
+	 MAIR_ATTRIDX(MAIR_ATTR_DEVICE_nGnRnE, MT_DEVICE_nGnRnE) |	\
 	 MAIR_ATTRIDX(MAIR_ATTR_DEVICE_nGnRE, MT_DEVICE_nGnRE) |	\
 	 MAIR_ATTRIDX(MAIR_ATTR_NORMAL_NC, MT_NORMAL_NC) |		\
 	 MAIR_ATTRIDX(MAIR_ATTR_NORMAL, MT_NORMAL) |			\

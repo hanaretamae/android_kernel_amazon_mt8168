@@ -20,3 +20,18 @@ config MTK_MTEE_EARLY_DIAGNOSTIC
 	  an enabled onyx watchdog before entering the built-in TEE driver.
 	  Supply mtk_wdt.deadline=30 on the kernel command line. This option
 	  does not enable Android handover.
+
+config MTK_MTEE_LEGACY_ALIAS_MAIR
+	bool "Diagnostic legacy Normal-memory MAIR slot for onyx MTEE aliases"
+	depends on MTK_MTEE_EARLY_DIAGNOSTIC && ARCH_MEDIATEK
+	depends on ARM64_4K_PAGES && ARM64_VA_BITS_39
+	default n
+	help
+	  Recovery diagnostic only. Reserve MAIR index 4 as Normal Write-Back
+	  memory, matching the measured vendor kernel's Normal-memory index.
+	  Move Device-nGnRE to unused index 6 and initialize its MAIR entry
+	  consistently so MMIO mappings retain their Device attributes.
+	  Normal index 0 and Tagged Normal index 1 remain unchanged, including
+	  the vm_get_page_prot() and MTE index assumptions. This changes the
+	  kernel-wide EL1 table and MMIO descriptor index at boot. Test the
+	  watchdog and a no-TEE control before using legacy AttrIndx=4 aliases.
