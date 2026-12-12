@@ -320,6 +320,36 @@ static bool stack_params;
 module_param(stack_params, bool, 0444);
 MODULE_PARM_DESC(stack_params, "Diagnostic: parameter array on current task stack (native VA only)");
 
+static bool mtee_diag_phys(const void *buffer, phys_addr_t *physical)
+{
+	struct page *page;
+
+	if (virt_addr_valid(buffer)) {
+		*physical = virt_to_phys(buffer);
+		return true;
+	}
+	if (!is_vmalloc_addr(buffer))
+		return false;
+	page = vmalloc_to_page(buffer);
+	if (!page)
+		return false;
+	*physical = page_to_phys(page) + offset_in_page(buffer);
+	return true;
+}
+
+static void mtee_trace_buffer(const char *label, const void *buffer)
+{
+	phys_addr_t physical;
+
+	if (!mtee_diag_phys(buffer, &physical)) {
+		pr_info("mtee-buffer: %s va=%lx unresolved\n", label, (unsigned long)buffer);
+		return;
+	}
+	pr_info("mtee-buffer: %s va=%lx pa=%llx legacy=%llx\n", label,
+		(unsigned long)buffer, (unsigned long long)physical,
+		(unsigned long long)(physical + 0xffffffbfc0000000ULL));
+}
+
 static unsigned long mtee_smc_address(const void *buffer)
 {
 	if (!tee_va_offset && !physical_buffers)
@@ -360,6 +390,18 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		pr_info("mtee-alias: SMC normal=%lx mapped=%lx same_page=%d\n",
 			(unsigned long)buf, (unsigned long)alias->address,
 			vmalloc_to_page(alias->address) == alias->page);
+	}
+	if (trace_smc && !alias && !tee_va_offset && !physical_buffers &&
+	    handle == MTEE_SESSION_HANDLE_SYSTEM &&
+	    (op == TZCMD_SYS_INIT || op == TZCMD_SYS_SESSION_CREATE)) {
+		mtee_trace_buffer("param", (void *)param_address);
+		mtee_trace_buffer("ree", (void *)ree_address);
+		if (op == TZCMD_SYS_SESSION_CREATE && (arg1 & 0xff) == TZPT_MEM_INPUT) {
+			const union MTEEC_PARAM *params = (void *)param_address;
+
+			mtee_trace_buffer("uuid", params[0].mem.buffer);
+			pr_info("mtee-buffer: types=%x uuid_size=%u\n", arg1, params[0].mem.size);
+		}
 	}
 	if (trace_smc)
 		pr_info("mtee-smc: handle=%x op=%x param=%lx ree=%lx offset=%lx vmalloc=%u\n",
