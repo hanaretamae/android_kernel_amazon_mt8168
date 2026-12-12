@@ -81,3 +81,4 @@ obj-$(CONFIG_PKVM_IOMMU_TEMPLATE)  += pkvm-iommu-temp/
 obj-$(CONFIG_MTK_MTEE)		+= mediatek-mtee/
 obj-$(CONFIG_ONYX_ASHMEM)	+= onyx-ashmem/
 obj-$(CONFIG_ONYX_MTK_SENSORS)	+= onyx-mtk-sensors/
+obj-$(CONFIG_ONYX_IDME)		+= onyx-idme/
