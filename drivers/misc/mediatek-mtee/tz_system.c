@@ -569,11 +569,55 @@ static int tz_ree_service(u32 op, u8 param[REE_SERVICE_BUFFER_SIZE])
 }
 
 
+/* Read-only diagnostic snapshot; do not read destructive GIC acknowledge regs. */
+static void mtee_log_cpu_context(void)
+{
+	u64 value;
+
+	asm volatile("mrs %0, currentel" : "=r"(value));
+	pr_info("mtee-context: currentel=%llx\n", value);
+	asm volatile("mrs %0, spsel" : "=r"(value));
+	pr_info("mtee-context: spsel=%llx\n", value);
+	asm volatile("mrs %0, daif" : "=r"(value));
+	pr_info("mtee-context: daif=%llx\n", value);
+	asm volatile("mrs %0, ttbr0_el1" : "=r"(value));
+	pr_info("mtee-context: ttbr0_el1=%llx\n", value);
+	asm volatile("mrs %0, ttbr1_el1" : "=r"(value));
+	pr_info("mtee-context: ttbr1_el1=%llx\n", value);
+	asm volatile("mrs %0, tpidr_el1" : "=r"(value));
+	pr_info("mtee-context: tpidr_el1=%llx\n", value);
+	asm volatile("mrs %0, contextidr_el1" : "=r"(value));
+	pr_info("mtee-context: contextidr_el1=%llx\n", value);
+	asm volatile("mrs %0, cpacr_el1" : "=r"(value));
+	pr_info("mtee-context: cpacr_el1=%llx\n", value);
+	asm volatile("mrs %0, cntkctl_el1" : "=r"(value));
+	pr_info("mtee-context: cntkctl_el1=%llx\n", value);
+	asm volatile("mrs %0, cntp_ctl_el0" : "=r"(value));
+	pr_info("mtee-context: cntp_ctl_el0=%llx\n", value);
+	asm volatile("mrs %0, cntv_ctl_el0" : "=r"(value));
+	pr_info("mtee-context: cntv_ctl_el0=%llx\n", value);
+	asm volatile("mrs %0, vbar_el1" : "=r"(value));
+	pr_info("mtee-context: vbar_el1=%llx\n", value);
+	asm volatile("mrs %0, s3_0_c12_c12_5" : "=r"(value));
+	pr_info("mtee-context: s3_0_c12_c12_5=%llx\n", value);
+	asm volatile("mrs %0, s3_0_c12_c12_4" : "=r"(value));
+	pr_info("mtee-context: s3_0_c12_c12_4=%llx\n", value);
+	asm volatile("mrs %0, s3_0_c4_c6_0" : "=r"(value));
+	pr_info("mtee-context: s3_0_c4_c6_0=%llx\n", value);
+	asm volatile("mrs %0, s3_0_c12_c12_7" : "=r"(value));
+	pr_info("mtee-context: s3_0_c12_c12_7=%llx\n", value);
+	asm volatile("mrs %0, s3_0_c12_c12_3" : "=r"(value));
+	pr_info("mtee-context: s3_0_c12_c12_3=%llx\n", value);
+}
+
 int KREE_InitTZ(void)
 {
 	uint32_t paramTypes;
 	union MTEEC_PARAM param[4];
 	int ret;
+
+	if (trace_smc)
+		mtee_log_cpu_context();
 
 	if (trace_smc) {
 		u64 tcr, sctlr, mair;
