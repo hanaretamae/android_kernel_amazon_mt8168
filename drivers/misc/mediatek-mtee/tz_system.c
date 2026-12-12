@@ -320,6 +320,10 @@ static bool stack_params;
 module_param(stack_params, bool, 0444);
 MODULE_PARM_DESC(stack_params, "Diagnostic: parameter array on current task stack (native VA only)");
 
+static bool legacy_stack_va;
+module_param(legacy_stack_va, bool, 0444);
+MODULE_PARM_DESC(legacy_stack_va, "Diagnostic: encode actual stack-buffer PA as legacy VA (does not create mappings)");
+
 static bool mtee_diag_phys(const void *buffer, phys_addr_t *physical)
 {
 	struct page *page;
@@ -363,6 +367,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	u64 ree_stack[REE_SERVICE_BUFFER_SIZE / sizeof(u64)];
 	u64 *ree_buffer = buf->ree;
 	union MTEEC_PARAM param_stack[4];
+	void *original_mem[4] = {};
+	bool converted_mem[4] = {};
 	u32 result;
 	struct arm_smccc_res res;
 	unsigned long reply;
@@ -403,6 +409,36 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			pr_info("mtee-buffer: types=%x uuid_size=%u\n", arg1, params[0].mem.size);
 		}
 	}
+	if (legacy_stack_va) {
+		phys_addr_t physical;
+		unsigned int i;
+
+		if (!stack_params || !stack_ree || alias || tee_va_offset ||
+		    physical_buffers || !in_task())
+			return TZ_RESULT_ERROR_BAD_PARAMETERS;
+		if (!mtee_diag_phys(param_stack, &physical) ||
+		    physical < 0x40000000ULL || physical >= 0x100000000ULL)
+			return TZ_RESULT_ERROR_BAD_PARAMETERS;
+		param_address = physical + 0xffffffbfc0000000ULL;
+		if (!mtee_diag_phys(ree_buffer, &physical) ||
+		    physical < 0x40000000ULL || physical >= 0x100000000ULL)
+			return TZ_RESULT_ERROR_BAD_PARAMETERS;
+		ree_address = physical + 0xffffffbfc0000000ULL;
+		for (i = 0; i < 4; i++) {
+			unsigned int type = (arg1 >> (8 * i)) & 0xff;
+
+			if (type != TZPT_MEM_INPUT && type != TZPT_MEM_OUTPUT &&
+			    type != TZPT_MEM_INOUT)
+				continue;
+			if (!mtee_diag_phys(param_stack[i].mem.buffer, &physical) ||
+			    physical < 0x40000000ULL || physical >= 0x100000000ULL)
+				return TZ_RESULT_ERROR_BAD_PARAMETERS;
+			original_mem[i] = param_stack[i].mem.buffer;
+			converted_mem[i] = true;
+			param_stack[i].mem.buffer = (void *)(unsigned long)
+				(physical + 0xffffffbfc0000000ULL);
+		}
+	}
 	if (trace_smc)
 		pr_info("mtee-smc: handle=%x op=%x param=%lx ree=%lx offset=%lx vmalloc=%u\n",
 			handle, op, param_address, ree_address, tee_va_offset, vmalloc_buffers);
@@ -437,6 +473,14 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		mtee_smc(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
 			      param_address, ree_address, 0, 0, &res);
 		step++;
+	}
+	if (legacy_stack_va) {
+		unsigned int i;
+
+		/* Restore NS-owned pointers before callers copy/free MEM payloads. */
+		for (i = 0; i < 4; i++)
+			if (converted_mem[i])
+				param_stack[i].mem.buffer = original_mem[i];
 	}
 	if (stack_params)
 		memcpy(buf->param, param_stack, sizeof(param_stack));
