@@ -13,6 +13,7 @@
 
 
 #include <linux/module.h>
+#include <linux/arm-smccc.h>
 #include <linux/types.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
@@ -96,37 +97,40 @@ struct tz_call_buf {
  * is then resumed. The result is in x3. x4-x17 are not preserved by the TEE
  * (SMCCC 1.0).
  */
+static bool trace_smc;
+module_param(trace_smc, bool, 0644);
+MODULE_PARM_DESC(trace_smc, "Log the first eight SMC responses per call");
+
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			   struct tz_call_buf *buf)
 {
-	register u64 x0 asm("x0") = SMC_MTEE_SERVICE_CALL;
-	register u64 x1 asm("x1") = handle;
-	register u64 x2 asm("x2") = op;
-	register u64 x3 asm("x3") = arg1;
-	register u64 x4 asm("x4") = (unsigned long)buf->param;
-	register u64 x5 asm("x5") = (unsigned long)buf->ree;
+	struct arm_smccc_res res;
+	unsigned long reply;
+	unsigned int step = 0;
 
-	asm volatile("smc #0"
-		     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5)
-		     :
-		     : "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
-		       "x14", "x15", "x16", "x17", "memory");
+	arm_smccc_smc(SMC_MTEE_SERVICE_CALL, handle, op, arg1,
+		      (unsigned long)buf->param, (unsigned long)buf->ree,
+		      0, 0, &res);
+	for (;;) {
+		if (trace_smc && step < 8)
+			pr_info("mtee-smc: step=%u x0=%lx x1=%lx x2=%lx x3=%lx\n",
+				step, res.a0, res.a1, res.a2, res.a3);
+		/* SMCCC error codes may be zero- or sign-extended. */
+		if ((u32)res.a0 == SMC_UNK)
+			return TZ_RESULT_ERROR_NOT_SUPPORTED;
+		if (!res.a1)
+			return res.a3;
 
-	while (x1 != 0 && x0 != SMC_UNK) {
-		/* The TEE needs a REE service: x2, parameters in buf->ree. */
-		x1 = tz_ree_service(x2, (u8 *)buf->ree);
-
-		/* Done: back to the TEE. */
-		x0 = SMC_MTEE_SERVICE_CALL;
-		asm volatile("smc #0"
-			     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
-			     :
-			     : "x4", "x5", "x6", "x7", "x8", "x9", "x10",
-			       "x11", "x12", "x13", "x14", "x15", "x16", "x17",
-			       "memory");
+		/* Keep all returned values in ordinary C storage across
+		 * the REE callback, which can clobber x0-x17. The kernel's
+		 * SMCCC wrapper reloads inputs immediately before SMC.
+		 */
+		reply = tz_ree_service(res.a2, (u8 *)buf->ree);
+		arm_smccc_smc(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
+			      (unsigned long)buf->param, (unsigned long)buf->ree,
+			      0, 0, &res);
+		step++;
 	}
-
-	return x3;
 }
 
 /*
