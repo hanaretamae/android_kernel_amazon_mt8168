@@ -18,6 +18,7 @@
 #include <linux/sched.h>
 #include <linux/smp.h>
 #include "tz_linear_stack.h"
+#include "tz_smc_alias.h"
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <linux/proc_fs.h>
@@ -1486,6 +1487,10 @@ static bool stack_selftest;
 module_param(stack_selftest, bool, 0444);
 MODULE_PARM_DESC(stack_selftest, "Diagnostic: test a linear stack and skip TEE registration");
 
+static bool alias_selftest;
+module_param(alias_selftest, bool, 0444);
+MODULE_PARM_DESC(alias_selftest, "Diagnostic: test an owned fixed VA alias and skip TEE registration");
+
 static int __init register_tz_driver(void)
 {
 	int ret = mtee_check_watchdog();
@@ -1493,6 +1498,12 @@ static int __init register_tz_driver(void)
 	if (ret) {
 		pr_warn("mtee-watchdog: not armed; skipping TEE probe\n");
 		return ret;
+	}
+
+	if (alias_selftest) {
+		ret = mtee_alias_selftest();
+		pr_info("mtee-alias: selftest result=%d; TEE probe skipped\n", ret);
+		return ret ? ret : -ECANCELED;
 	}
 
 	if (stack_selftest) {

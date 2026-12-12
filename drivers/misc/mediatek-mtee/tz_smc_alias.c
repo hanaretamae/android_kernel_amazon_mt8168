@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Onyx-only diagnostic alias; the kernel's normal memory layout is unchanged. */
+#include <linux/errno.h>
+#include <linux/gfp.h>
+#include <linux/irqflags.h>
+#include <linux/kernel.h>
+#include <linux/mm.h>
+#include <linux/preempt.h>
+#include <linux/sched.h>
+#include <linux/vmalloc.h>
+#include <asm/cacheflush.h>
+#include <asm/memory.h>
+#include <asm/pgtable.h>
+#include "tz_smc_alias.h"
+
+#if IS_BUILTIN(CONFIG_MTK_MTEE)
+void mtee_alias_free(struct mtee_smc_alias *alias)
+{
+	if (alias->area)
+		free_vm_area(alias->area);
+	if (alias->page)
+		__free_page(alias->page);
+	*alias = (struct mtee_smc_alias) {};
+}
+
+int mtee_alias_alloc(struct mtee_smc_alias *alias, size_t size)
+{
+	const unsigned long offset = 0xffffffbfc0000000UL;
+	unsigned long address;
+	int ret;
+
+	*alias = (struct mtee_smc_alias) {};
+	if (!in_task() || !preemptible() || irqs_disabled() ||
+	    VA_BITS != 39 || PAGE_SIZE != 4096 || IS_ENABLED(CONFIG_KASAN))
+		return -EOPNOTSUPP;
+	if (!size || size > PAGE_SIZE)
+		return -EINVAL;
+	alias->page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!alias->page)
+		return -ENOMEM;
+	address = (unsigned long)page_to_phys(alias->page) + offset;
+	/* Stay in the module VA window, away from the kernel image/other maps. */
+	if (address < MODULES_VADDR || address > MODULES_END - 2 * PAGE_SIZE) {
+		ret = -ERANGE;
+		goto fail;
+	}
+	/* Keep the ordinary guard page; never replace an existing mapping. */
+	alias->area = __get_vm_area_caller(PAGE_SIZE, VM_MAP, address,
+			address + 2 * PAGE_SIZE, (const void *)_RET_IP_);
+	if (!alias->area) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	if ((unsigned long)alias->area->addr != address) {
+		ret = -EADDRNOTAVAIL;
+		goto fail;
+	}
+	ret = vmap_pages_range(address, address + PAGE_SIZE, PAGE_KERNEL,
+			&alias->page, PAGE_SHIFT);
+	if (ret)
+		goto fail;
+	if (vmalloc_to_page((void *)address) != alias->page) {
+		ret = -EFAULT;
+		goto fail;
+	}
+	alias->normal = page_address(alias->page);
+	alias->address = (void *)address;
+	return 0;
+fail:
+	mtee_alias_free(alias);
+	return ret;
+}
+
+void mtee_alias_sync(const struct mtee_smc_alias *alias)
+{
+	if (alias->normal)
+		dcache_clean_inval_poc((unsigned long)alias->normal,
+			(unsigned long)alias->normal + PAGE_SIZE);
+}
+#else
+/* Fixed-address reservation is a built-in diagnostic, not a module API. */
+int mtee_alias_alloc(struct mtee_smc_alias *alias, size_t size)
+{
+	*alias = (struct mtee_smc_alias) {};
+	(void)size;
+	return -EOPNOTSUPP;
+}
+void mtee_alias_free(struct mtee_smc_alias *alias)
+{
+	*alias = (struct mtee_smc_alias) {};
+}
+void mtee_alias_sync(const struct mtee_smc_alias *alias)
+{
+	(void)alias;
+}
+#endif
+
+int mtee_alias_selftest(void)
+{
+	struct mtee_smc_alias alias;
+	u64 *normal, *mapped;
+	int ret;
+
+	ret = mtee_alias_alloc(&alias, sizeof(u64));
+	if (ret)
+		return ret;
+	normal = alias.normal;
+	mapped = alias.address;
+	WRITE_ONCE(*normal, 0x4d54454512345678ULL);
+	mtee_alias_sync(&alias);
+	ret = READ_ONCE(*mapped) == 0x4d54454512345678ULL ? 0 : -EIO;
+	if (!ret) {
+		WRITE_ONCE(*mapped, 0x123456784d544545ULL);
+		mtee_alias_sync(&alias);
+		if (READ_ONCE(*normal) != 0x123456784d544545ULL)
+			ret = -EIO;
+	}
+	pr_info("mtee-alias: normal=%lx mapped=%lx same_page=%d result=%d\n",
+		(unsigned long)normal, (unsigned long)mapped,
+		vmalloc_to_page(mapped) == alias.page, ret);
+	mtee_alias_free(&alias);
+	return ret;
+}
