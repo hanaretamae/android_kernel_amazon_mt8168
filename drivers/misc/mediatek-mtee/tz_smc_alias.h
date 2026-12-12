@@ -9,8 +9,10 @@ struct mtee_smc_alias {
 	struct vm_struct *area;
 	void *normal;
 	void *address;
+	bool borrowed;
 };
 int mtee_alias_alloc(struct mtee_smc_alias *alias, size_t size);
+int mtee_alias_map_existing(struct mtee_smc_alias *alias, struct page *page);
 void mtee_alias_free(struct mtee_smc_alias *alias);
 void mtee_alias_sync(const struct mtee_smc_alias *alias);
 int mtee_alias_selftest(void);

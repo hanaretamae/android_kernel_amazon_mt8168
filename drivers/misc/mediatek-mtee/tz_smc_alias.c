@@ -27,8 +27,12 @@ void mtee_alias_free(struct mtee_smc_alias *alias)
 {
 	if (alias->area)
 		free_vm_area(alias->area);
-	if (alias->page)
-		__free_page(alias->page);
+	if (alias->page) {
+		if (alias->borrowed)
+			put_page(alias->page);
+		else
+			__free_page(alias->page);
+	}
 	*alias = (struct mtee_smc_alias) {};
 }
 
@@ -85,6 +89,62 @@ fail:
 	return ret;
 }
 
+int mtee_alias_map_existing(struct mtee_smc_alias *alias, struct page *page)
+{
+	const unsigned long offset = 0xffffffbfc0000000UL;
+	unsigned long address;
+	pgprot_t prot = PAGE_KERNEL;
+	int ret;
+
+	*alias = (struct mtee_smc_alias) {};
+	if (!in_task() || !preemptible() || irqs_disabled() ||
+	    VA_BITS != 39 || PAGE_SIZE != 4096 || IS_ENABLED(CONFIG_KASAN))
+		return -EOPNOTSUPP;
+	if (!page)
+		return -EINVAL;
+	get_page(page);
+	alias->page = page;
+	alias->borrowed = true;
+	address = (unsigned long)page_to_phys(alias->page) + offset;
+	/* Stay in the module VA window, away from the kernel image/other maps. */
+	if (address < MODULES_VADDR || address > MODULES_END - 2 * PAGE_SIZE) {
+		ret = -ERANGE;
+		goto fail;
+	}
+	/* Keep the ordinary guard page; never replace an existing mapping. */
+	alias->area = __get_vm_area_caller(PAGE_SIZE, VM_MAP, address,
+			address + 2 * PAGE_SIZE, (const void *)_RET_IP_);
+	if (!alias->area) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	if ((unsigned long)alias->area->addr != address) {
+		ret = -EADDRNOTAVAIL;
+		goto fail;
+	}
+	if (alias_attr4)
+		prot = __pgprot((pgprot_val(prot) & ~PTE_ATTRINDX_MASK) | PTE_ATTRINDX(4));
+	ret = vmap_pages_range(address, address + PAGE_SIZE, prot,
+			&alias->page, PAGE_SHIFT);
+	if (ret)
+		goto fail;
+	if (vmalloc_to_page((void *)address) != alias->page) {
+		ret = -EFAULT;
+		goto fail;
+	}
+	/* Never clean/invalidate a live task stack page through this alias. */
+	alias->normal = NULL;
+	alias->address = (void *)address;
+	pr_info("mtee-alias: mapping prot=%llx attr4=%u\n",
+		(unsigned long long)pgprot_val(prot), alias_attr4);
+	pr_info("mtee-alias: borrowed pa=%llx va=%lx\n",
+		(unsigned long long)page_to_phys(page), address);
+	return 0;
+fail:
+	mtee_alias_free(alias);
+	return ret;
+}
+
 void mtee_alias_sync(const struct mtee_smc_alias *alias)
 {
 	if (alias->normal)
@@ -97,6 +157,12 @@ int mtee_alias_alloc(struct mtee_smc_alias *alias, size_t size)
 {
 	*alias = (struct mtee_smc_alias) {};
 	(void)size;
+	return -EOPNOTSUPP;
+}
+int mtee_alias_map_existing(struct mtee_smc_alias *alias, struct page *page)
+{
+	*alias = (struct mtee_smc_alias) {};
+	(void)page;
 	return -EOPNOTSUPP;
 }
 void mtee_alias_free(struct mtee_smc_alias *alias)
