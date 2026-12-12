@@ -316,6 +316,10 @@ static bool stack_ree;
 module_param(stack_ree, bool, 0444);
 MODULE_PARM_DESC(stack_ree, "Diagnostic: REE buffer on the current task stack (native VA only)");
 
+static unsigned int stack_ree_bias = 8;
+module_param(stack_ree_bias, uint, 0444);
+MODULE_PARM_DESC(stack_ree_bias, "Diagnostic: 0 or 8 byte REE offset in an aligned task-stack allocation");
+
 static bool stack_params;
 module_param(stack_params, bool, 0444);
 MODULE_PARM_DESC(stack_params, "Diagnostic: parameter array on current task stack (native VA only)");
@@ -368,7 +372,7 @@ static unsigned long mtee_smc_address(const void *buffer)
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			   struct tz_call_buf *buf, const struct mtee_smc_alias *alias)
 {
-	u64 ree_stack[REE_SERVICE_BUFFER_SIZE / sizeof(u64)];
+	u64 ree_stack[REE_SERVICE_BUFFER_SIZE / sizeof(u64) + 1] __aligned(16);
 	u64 *ree_buffer = buf->ree;
 	union MTEEC_PARAM param_stack[4];
 	void *original_mem[4] = {};
@@ -393,8 +397,10 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		param_address = (unsigned long)param_stack;
 	}
 	if (stack_ree) {
+		if (stack_ree_bias != 0 && stack_ree_bias != 8)
+			return TZ_RESULT_ERROR_BAD_PARAMETERS;
 		memset(ree_stack, 0, sizeof(ree_stack));
-		ree_buffer = ree_stack;
+		ree_buffer = ree_stack + stack_ree_bias / sizeof(u64);
 		ree_address = (unsigned long)ree_buffer;
 	}
 	if (alias) {
@@ -434,7 +440,7 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		    physical < 0x40000000ULL || physical >= 0x100000000ULL)
 			return TZ_RESULT_ERROR_BAD_PARAMETERS;
 		if (map_legacy_stack && ((physical & PAGE_MASK) != stack_page ||
-		    sizeof(ree_stack) > PAGE_SIZE - offset_in_page(physical)))
+		    REE_SERVICE_BUFFER_SIZE > PAGE_SIZE - offset_in_page(physical)))
 			return TZ_RESULT_ERROR_BAD_PARAMETERS;
 		ree_address = physical + 0xffffffbfc0000000ULL;
 		for (i = 0; i < 4; i++) {
