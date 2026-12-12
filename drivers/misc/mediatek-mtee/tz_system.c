@@ -328,6 +328,10 @@ static bool legacy_stack_va;
 module_param(legacy_stack_va, bool, 0444);
 MODULE_PARM_DESC(legacy_stack_va, "Diagnostic: encode actual stack-buffer PA as legacy VA (does not create mappings)");
 
+static bool legacy_params_only;
+module_param(legacy_params_only, bool, 0444);
+MODULE_PARM_DESC(legacy_params_only, "Diagnostic: legacy parameter/UUID alias with native REE address");
+
 static bool map_legacy_stack;
 module_param(map_legacy_stack, bool, 0444);
 MODULE_PARM_DESC(map_legacy_stack, "Diagnostic: pin/map the shared stack page at its legacy VA (requires legacy_stack_va)");
@@ -412,6 +416,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	unsigned long param_address = mtee_smc_address(buf->param);
 	unsigned long ree_address = mtee_smc_address(buf->ree);
 
+	if (legacy_params_only && (!legacy_stack_va || !map_legacy_stack))
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (map_legacy_stack && !legacy_stack_va)
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (stack_ree || stack_params) {
@@ -471,7 +477,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		if (map_legacy_stack && ((physical & PAGE_MASK) != stack_page ||
 		    REE_SERVICE_BUFFER_SIZE > PAGE_SIZE - offset_in_page(physical)))
 			return TZ_RESULT_ERROR_BAD_PARAMETERS;
-		ree_address = physical + 0xffffffbfc0000000ULL;
+		if (!legacy_params_only)
+			ree_address = physical + 0xffffffbfc0000000ULL;
 		for (i = 0; i < 4; i++) {
 			unsigned int type = (arg1 >> (8 * i)) & 0xff;
 
