@@ -504,6 +504,15 @@ static DEFINE_SPINLOCK(mtee_high_ree_lock);
 static struct semaphore mtee_high_ree_free =
 	__SEMAPHORE_INITIALIZER(mtee_high_ree_free, MTEE_HIGH_REE_SLOTS);
 static unsigned long mtee_high_ree_used;
+/*
+ * Diagnostic: start the slots this many bytes into the high page (a multiple
+ * of 8), e.g. 0x618 like the vmapped stack buffer whose legacy address the
+ * TEE accepted. Fewer slots fit after a bias.
+ */
+static unsigned int high_ree_bias;
+module_param(high_ree_bias, uint, 0444);
+MODULE_PARM_DESC(high_ree_bias, "Diagnostic: byte offset of the first high REE slot in its page");
+static unsigned int mtee_high_ree_slots = MTEE_HIGH_REE_SLOTS;
 static phys_addr_t mtee_high_ree_base;
 
 static bool mtee_high_ree_range_ok(phys_addr_t base, phys_addr_t size)
@@ -534,12 +543,20 @@ static int mtee_high_ree_setup(void)
 		ret = -ENODEV;
 		goto out;
 	}
+	if (high_ree_bias % 8 || high_ree_bias > PAGE_SIZE - REE_SERVICE_BUFFER_SIZE) {
+		pr_info("mtee-high-ree: bad bias %u\n", high_ree_bias);
+		ret = -EINVAL;
+		goto out;
+	}
+	/* No slot has been handed out yet: setup runs once, before any get. */
+	mtee_high_ree_slots = (PAGE_SIZE - high_ree_bias) / REE_SERVICE_BUFFER_SIZE;
+	sema_init(&mtee_high_ree_free, mtee_high_ree_slots);
 	memset(phys_to_virt(rmem->base), 0, PAGE_SIZE);
 	mtee_high_ree_base = rmem->base;
-	pr_info("mtee-high-ree: pa=%llx legacy=%llx slots=%lu\n",
+	pr_info("mtee-high-ree: pa=%llx legacy=%llx slots=%u bias=%x\n",
 		(unsigned long long)rmem->base,
 		(unsigned long long)(rmem->base + MTEE_LEGACY_VA_OFFSET),
-		(unsigned long)MTEE_HIGH_REE_SLOTS);
+		mtee_high_ree_slots, high_ree_bias);
 out:
 	mutex_unlock(&mtee_high_ree_setup_lock);
 	return ret;
@@ -551,11 +568,11 @@ static u64 *mtee_high_ree_get(unsigned int *slot)
 
 	down(&mtee_high_ree_free);
 	spin_lock(&mtee_high_ree_lock);
-	i = find_first_zero_bit(&mtee_high_ree_used, MTEE_HIGH_REE_SLOTS);
+	i = find_first_zero_bit(&mtee_high_ree_used, mtee_high_ree_slots);
 	__set_bit(i, &mtee_high_ree_used);
 	spin_unlock(&mtee_high_ree_lock);
 	*slot = i;
-	return phys_to_virt(mtee_high_ree_base + i * REE_SERVICE_BUFFER_SIZE);
+	return phys_to_virt(mtee_high_ree_base + high_ree_bias + i * REE_SERVICE_BUFFER_SIZE);
 }
 
 static void mtee_high_ree_put(unsigned int slot)
