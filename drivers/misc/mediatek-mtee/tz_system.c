@@ -324,6 +324,10 @@ static bool legacy_stack_va;
 module_param(legacy_stack_va, bool, 0444);
 MODULE_PARM_DESC(legacy_stack_va, "Diagnostic: encode actual stack-buffer PA as legacy VA (does not create mappings)");
 
+static bool map_legacy_stack;
+module_param(map_legacy_stack, bool, 0444);
+MODULE_PARM_DESC(map_legacy_stack, "Diagnostic: pin/map the shared stack page at its legacy VA (requires legacy_stack_va)");
+
 static bool mtee_diag_phys(const void *buffer, phys_addr_t *physical)
 {
 	struct page *page;
@@ -369,6 +373,7 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	union MTEEC_PARAM param_stack[4];
 	void *original_mem[4] = {};
 	bool converted_mem[4] = {};
+	struct mtee_smc_alias borrowed_alias = {};
 	u32 result;
 	struct arm_smccc_res res;
 	unsigned long reply;
@@ -376,6 +381,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	unsigned long param_address = mtee_smc_address(buf->param);
 	unsigned long ree_address = mtee_smc_address(buf->ree);
 
+	if (map_legacy_stack && !legacy_stack_va)
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (stack_ree || stack_params) {
 		/* Never feed a vmapped stack to virt_to_phys or an alias offset. */
 		if (alias || tee_va_offset || physical_buffers || !in_task())
@@ -410,7 +417,7 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		}
 	}
 	if (legacy_stack_va) {
-		phys_addr_t physical;
+		phys_addr_t physical, stack_page;
 		unsigned int i;
 
 		if (!stack_params || !stack_ree || alias || tee_va_offset ||
@@ -419,9 +426,15 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		if (!mtee_diag_phys(param_stack, &physical) ||
 		    physical < 0x40000000ULL || physical >= 0x100000000ULL)
 			return TZ_RESULT_ERROR_BAD_PARAMETERS;
+		stack_page = physical & PAGE_MASK;
+		if (map_legacy_stack && sizeof(param_stack) > PAGE_SIZE - offset_in_page(physical))
+			return TZ_RESULT_ERROR_BAD_PARAMETERS;
 		param_address = physical + 0xffffffbfc0000000ULL;
 		if (!mtee_diag_phys(ree_buffer, &physical) ||
 		    physical < 0x40000000ULL || physical >= 0x100000000ULL)
+			return TZ_RESULT_ERROR_BAD_PARAMETERS;
+		if (map_legacy_stack && ((physical & PAGE_MASK) != stack_page ||
+		    sizeof(ree_stack) > PAGE_SIZE - offset_in_page(physical)))
 			return TZ_RESULT_ERROR_BAD_PARAMETERS;
 		ree_address = physical + 0xffffffbfc0000000ULL;
 		for (i = 0; i < 4; i++) {
@@ -433,10 +446,21 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			if (!mtee_diag_phys(param_stack[i].mem.buffer, &physical) ||
 			    physical < 0x40000000ULL || physical >= 0x100000000ULL)
 				return TZ_RESULT_ERROR_BAD_PARAMETERS;
+			if (map_legacy_stack && ((physical & PAGE_MASK) != stack_page ||
+			    param_stack[i].mem.size > PAGE_SIZE - offset_in_page(physical)))
+				return TZ_RESULT_ERROR_BAD_PARAMETERS;
 			original_mem[i] = param_stack[i].mem.buffer;
 			converted_mem[i] = true;
 			param_stack[i].mem.buffer = (void *)(unsigned long)
 				(physical + 0xffffffbfc0000000ULL);
+		}
+		if (map_legacy_stack) {
+			int mapped = mtee_alias_map_existing(&borrowed_alias,
+				pfn_to_page(stack_page >> PAGE_SHIFT));
+
+			if (mapped)
+				return mapped == -ENOMEM ? TZ_RESULT_ERROR_OUT_OF_MEMORY :
+					TZ_RESULT_ERROR_NOT_SUPPORTED;
 		}
 	}
 	if (trace_smc)
@@ -484,6 +508,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	}
 	if (stack_params)
 		memcpy(buf->param, param_stack, sizeof(param_stack));
+	if (map_legacy_stack)
+		mtee_alias_free(&borrowed_alias);
 	return result;
 }
 
