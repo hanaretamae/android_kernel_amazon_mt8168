@@ -32,6 +32,7 @@
 #include <linux/clk.h>
 #include <linux/irqdomain.h>
 #include <linux/of_platform.h>
+#include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/completion.h>
 
@@ -1446,10 +1447,45 @@ static struct platform_driver tz_driver = {
  *   None
  *
  ******************************************************************************/
+/* Built-in recovery diagnostics must not enter TEE before a watchdog
+ * is running. This read-only guard is specific to the onyx MT6589-style WDT.
+ */
+static bool require_early_wdt;
+module_param(require_early_wdt, bool, 0444);
+MODULE_PARM_DESC(require_early_wdt, "Diagnostic: refuse TEE probe unless the onyx watchdog is enabled");
+
+static int mtee_check_watchdog(void)
+{
+	struct device_node *node;
+	void __iomem *base;
+	u32 mode, length;
+
+	if (!require_early_wdt)
+		return 0;
+	node = of_find_compatible_node(NULL, NULL, "mediatek,mt6589-wdt");
+	if (!node)
+		return -ENODEV;
+	base = of_iomap(node, 0);
+	of_node_put(node);
+	if (!base)
+		return -ENODEV;
+	mode = readl(base);
+	length = readl(base + 4);
+	iounmap(base);
+	pr_info("mtee-watchdog: mode=%x length=%x\n", mode, length);
+	if (!(mode & 1) || !(length & 0xffe0))
+		return -ENODEV;
+	return 0;
+}
+
 static int __init register_tz_driver(void)
 {
-	int ret = 0;
+	int ret = mtee_check_watchdog();
 
+	if (ret) {
+		pr_warn("mtee-watchdog: not armed; skipping TEE probe\n");
+		return ret;
+	}
 
 	if (platform_driver_register(&tz_driver)) {
 		ret = -ENODEV;
