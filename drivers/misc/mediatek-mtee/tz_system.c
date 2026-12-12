@@ -13,6 +13,7 @@
 
 
 #include <linux/module.h>
+#include "tz_linear_stack.h"
 #include <linux/smp.h>
 #include <linux/arm-smccc.h>
 #include <linux/irqflags.h>
@@ -141,7 +142,7 @@ MODULE_PARM_DESC(capture_registers, "Diagnostic: capture x0-x17, zero unused x8-
  * The function ID and x0-x7 inputs stay the same. This does not negotiate
  * SMCCC 1.2 or assume that caller-clobbered return registers have ABI meaning.
  */
-static void mtee_raw_smc(unsigned long a0, unsigned long a1, unsigned long a2,
+static void mtee_raw_smc_direct(unsigned long a0, unsigned long a1, unsigned long a2,
 			 unsigned long a3, unsigned long a4, unsigned long a5,
 			 unsigned long a6, unsigned long a7, struct arm_smccc_res *res)
 {
@@ -167,6 +168,59 @@ static void mtee_raw_smc(unsigned long a0, unsigned long a1, unsigned long a2,
 		pr_info("mtee-regs: step=%u x11=%lx x12=%lx x13=%lx x14=%lx x15=%lx x16=%lx x17=%lx\n",
 			captures, out.a11, out.a12, out.a13, out.a14, out.a15, out.a16, out.a17);
 		captures++;
+	}
+}
+
+static bool linear_smc_stack;
+module_param(linear_smc_stack, bool, 0444);
+MODULE_PARM_DESC(linear_smc_stack, "Diagnostic: invoke SMC on a private linear stack (task context only)");
+
+struct mtee_linear_call {
+	unsigned long args[8];
+	struct arm_smccc_res *result;
+};
+
+static void mtee_smc_linear_invoke(void *argument)
+{
+	struct mtee_linear_call *call = argument;
+	unsigned long sp;
+	static unsigned int traces;
+
+	asm volatile("mov %0, sp" : "=r"(sp) : : "memory");
+	if (trace_smc && traces < 8) {
+		pr_info("mtee-linear-smc: sp=%lx linear=%d\n", sp,
+			virt_addr_valid((void *)sp));
+		traces++;
+	}
+	mtee_raw_smc_direct(call->args[0], call->args[1], call->args[2],
+		call->args[3], call->args[4], call->args[5], call->args[6],
+		call->args[7], call->result);
+}
+
+static void mtee_raw_smc(unsigned long a0, unsigned long a1, unsigned long a2,
+			 unsigned long a3, unsigned long a4, unsigned long a5,
+			 unsigned long a6, unsigned long a7, struct arm_smccc_res *res)
+{
+	struct mtee_linear_call call = {
+		.args = { a0, a1, a2, a3, a4, a5, a6, a7 }, .result = res,
+	};
+	static bool reported;
+	int ret;
+
+	if (!linear_smc_stack) {
+		mtee_raw_smc_direct(a0, a1, a2, a3, a4, a5, a6, a7, res);
+		return;
+	}
+	ret = mtee_call_on_linear_stack(mtee_smc_linear_invoke, &call);
+	if (ret) {
+		/* No SMC was issued. Report transport failure, never success. */
+		*res = (struct arm_smccc_res) {
+			.a0 = SMC_UNK, .a3 = TZ_RESULT_ERROR_NOT_SUPPORTED,
+		};
+		if (!reported) {
+			pr_warn("mtee-linear-smc: call rejected before SMC: %d\n", ret);
+			reported = true;
+		}
 	}
 }
 
