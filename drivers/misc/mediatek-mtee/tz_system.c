@@ -499,6 +499,49 @@ static void mtee_high_ree_from_tee(const void *slot)
 	dcache_inval_poc(start, start + REE_SERVICE_BUFFER_SIZE);
 }
 
+/*
+ * Diagnostic: also map the high page at its legacy VA in the normal-world
+ * page tables (test 158 passed that VA unmapped). Unlike the alias helper,
+ * the VA may be in the vmalloc window (PA >= 0xc0000000); an existing
+ * mapping is never replaced.
+ */
+static bool high_ree_map;
+module_param(high_ree_map, bool, 0444);
+MODULE_PARM_DESC(high_ree_map, "Diagnostic: map the high REE page at its legacy VA (any kernel VA window)");
+
+static struct vm_struct *mtee_high_map_area;
+
+static int mtee_high_ree_map_legacy(phys_addr_t base)
+{
+	unsigned long address = (unsigned long)(base + MTEE_LEGACY_VA_OFFSET);
+	struct page *page = pfn_to_page(PHYS_PFN(base));
+	int ret;
+
+	if (address < MODULES_VADDR || address > VMALLOC_END - 2 * PAGE_SIZE)
+		return -ERANGE;
+	mtee_high_map_area = __get_vm_area_caller(PAGE_SIZE, VM_MAP, address,
+			address + 2 * PAGE_SIZE, __builtin_return_address(0));
+	if (!mtee_high_map_area)
+		return -ENOMEM;
+	if ((unsigned long)mtee_high_map_area->addr != address) {
+		ret = -EADDRNOTAVAIL;
+		goto fail;
+	}
+	ret = vmap_pages_range(address, address + PAGE_SIZE, PAGE_KERNEL, &page, PAGE_SHIFT);
+	if (ret)
+		goto fail;
+	if (vmalloc_to_page((void *)address) != page) {
+		ret = -EFAULT;
+		goto fail;
+	}
+	pr_info("mtee-high-ree: mapped pa=%llx at va=%lx\n", (unsigned long long)base, address);
+	return 0;
+fail:
+	free_vm_area(mtee_high_map_area);
+	mtee_high_map_area = NULL;
+	return ret;
+}
+
 static DEFINE_MUTEX(mtee_high_ree_setup_lock);
 static DEFINE_SPINLOCK(mtee_high_ree_lock);
 static struct semaphore mtee_high_ree_free =
@@ -631,6 +674,15 @@ static int mtee_high_ree_setup(void)
 		mtee_high_ree_slots = MTEE_ALIAS_STACK_SLOTS;
 	}
 	sema_init(&mtee_high_ree_free, mtee_high_ree_slots);
+	if (high_ree_map) {
+		int mapped = mtee_high_ree_map_legacy(rmem->base);
+
+		if (mapped) {
+			pr_info("mtee-high-ree: legacy map failed %d\n", mapped);
+			ret = mapped;
+			goto out;
+		}
+	}
 	memset(phys_to_virt(rmem->base), 0, PAGE_SIZE);
 	mtee_high_ree_base = rmem->base;
 	pr_info("mtee-high-ree: pa=%llx legacy=%llx slots=%u bias=%x\n",
