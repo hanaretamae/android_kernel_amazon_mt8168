@@ -13,6 +13,7 @@
 
 
 #include <linux/module.h>
+#include <linux/smp.h>
 #include <linux/arm-smccc.h>
 #include <linux/irqflags.h>
 #include <linux/preempt.h>
@@ -492,6 +493,7 @@ int KREE_InitTZ(void)
 		asm volatile("mrs %0, tcr_el1" : "=r"(tcr));
 		asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
 		asm volatile("mrs %0, mair_el1" : "=r"(mair));
+		pr_info("mtee-smc: initial CPU=%u\n", raw_smp_processor_id());
 		pr_info("mtee-smc: TCR=%llx SCTLR=%llx MAIR=%llx PAGE_OFFSET=%lx\n",
 			tcr, sctlr, mair, PAGE_OFFSET);
 	}

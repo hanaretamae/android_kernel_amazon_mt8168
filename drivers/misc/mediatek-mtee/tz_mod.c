@@ -14,6 +14,9 @@
 
 #include <linux/module.h>
 #include <linux/init.h>
+#include <linux/cpumask.h>
+#include <linux/sched.h>
+#include <linux/smp.h>
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <linux/proc_fs.h>
@@ -1514,11 +1517,36 @@ static int __init register_tz_driver(void)
  *   None
  *
  ******************************************************************************/
+static bool init_cpu0 = IS_ENABLED(CONFIG_MTK_MTEE_EARLY_DIAGNOSTIC);
+module_param(init_cpu0, bool, 0444);
+MODULE_PARM_DESC(init_cpu0, "Diagnostic: pin initial TEE registration to CPU0, then restore affinity");
+
+static int __init mtee_register_cpu0(void)
+{
+	cpumask_var_t saved;
+	int ret, restore_ret;
+
+	if (!alloc_cpumask_var(&saved, GFP_KERNEL))
+		return -ENOMEM;
+	cpumask_copy(saved, current->cpus_ptr);
+	ret = set_cpus_allowed_ptr(current, cpumask_of(0));
+	if (ret)
+		goto out;
+	pr_info("mtee-init-order: initialising on CPU%u\n", raw_smp_processor_id());
+	ret = register_tz_driver();
+	restore_ret = set_cpus_allowed_ptr(current, saved);
+	if (restore_ret)
+		pr_warn("mtee-init-order: could not restore affinity: %d\n", restore_ret);
+out:
+	free_cpumask_var(saved);
+	return ret;
+}
+
 static int __init tz_client_init(void)
 {
 	int ret = 0;
 
-	ret = register_tz_driver();
+	ret = init_cpu0 ? mtee_register_cpu0() : register_tz_driver();
 	if (ret) {
 		pr_warn("[%s] register device/driver failed, ret:%d\n",
 			MODULE_NAME,
