@@ -23,6 +23,10 @@
 #include <linux/types.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
+#include <linux/of.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/semaphore.h>
+#include <linux/bitops.h>
 #include <linux/vmalloc.h>
 #include <linux/delay.h>
 #include <linux/kthread.h>
@@ -453,6 +457,90 @@ static void mtee_mem_bounce_finish(union MTEEC_PARAM *param,
 	param->mem.buffer = bounce->original;
 }
 
+/*
+ * Diagnostic: the REE service buffer in a page above 2 GiB, from the
+ * "memory-region" of the mediatek,mtee node, handed to the TEE at its
+ * legacy (4.14 linear) VA. The page is in the 6.18 linear map, so the
+ * kernel uses it directly. It is split into REE_SERVICE_BUFFER_SIZE slots,
+ * one per concurrent call (a call sleeps in REE services such as
+ * semaphore down, so a slot cannot be per CPU).
+ */
+#define MTEE_HIGH_REE_MIN_PA 0x80000000ULL
+#define MTEE_HIGH_REE_END_PA 0x100000000ULL
+#define MTEE_HIGH_REE_SLOTS (PAGE_SIZE / REE_SERVICE_BUFFER_SIZE)
+#define MTEE_LEGACY_VA_OFFSET 0xffffffbfc0000000ULL
+
+static bool high_ree;
+module_param(high_ree, bool, 0444);
+MODULE_PARM_DESC(high_ree, "Diagnostic: REE buffer in the reserved high page at its legacy VA (requires legacy_params_only)");
+
+static DEFINE_MUTEX(mtee_high_ree_setup_lock);
+static DEFINE_SPINLOCK(mtee_high_ree_lock);
+static struct semaphore mtee_high_ree_free =
+	__SEMAPHORE_INITIALIZER(mtee_high_ree_free, MTEE_HIGH_REE_SLOTS);
+static unsigned long mtee_high_ree_used;
+static phys_addr_t mtee_high_ree_base;
+
+static bool mtee_high_ree_range_ok(phys_addr_t base, phys_addr_t size)
+{
+	return base >= MTEE_HIGH_REE_MIN_PA && PAGE_ALIGNED(base) &&
+	       size >= PAGE_SIZE && base + PAGE_SIZE <= MTEE_HIGH_REE_END_PA;
+}
+
+static int mtee_high_ree_setup(void)
+{
+	struct device_node *node, *region = NULL;
+	struct reserved_mem *rmem = NULL;
+	int ret = 0;
+
+	mutex_lock(&mtee_high_ree_setup_lock);
+	if (mtee_high_ree_base)
+		goto out;
+	node = of_find_compatible_node(NULL, NULL, "mediatek,mtee");
+	if (node)
+		region = of_parse_phandle(node, "memory-region", 0);
+	of_node_put(node);
+	if (region)
+		rmem = of_reserved_mem_lookup(region);
+	of_node_put(region);
+	if (!rmem || !mtee_high_ree_range_ok(rmem->base, rmem->size) ||
+	    !pfn_valid(PHYS_PFN(rmem->base))) {
+		pr_info("mtee-high-ree: no usable memory-region\n");
+		ret = -ENODEV;
+		goto out;
+	}
+	memset(phys_to_virt(rmem->base), 0, PAGE_SIZE);
+	mtee_high_ree_base = rmem->base;
+	pr_info("mtee-high-ree: pa=%llx legacy=%llx slots=%lu\n",
+		(unsigned long long)rmem->base,
+		(unsigned long long)(rmem->base + MTEE_LEGACY_VA_OFFSET),
+		(unsigned long)MTEE_HIGH_REE_SLOTS);
+out:
+	mutex_unlock(&mtee_high_ree_setup_lock);
+	return ret;
+}
+
+static u64 *mtee_high_ree_get(unsigned int *slot)
+{
+	unsigned int i;
+
+	down(&mtee_high_ree_free);
+	spin_lock(&mtee_high_ree_lock);
+	i = find_first_zero_bit(&mtee_high_ree_used, MTEE_HIGH_REE_SLOTS);
+	__set_bit(i, &mtee_high_ree_used);
+	spin_unlock(&mtee_high_ree_lock);
+	*slot = i;
+	return phys_to_virt(mtee_high_ree_base + i * REE_SERVICE_BUFFER_SIZE);
+}
+
+static void mtee_high_ree_put(unsigned int slot)
+{
+	spin_lock(&mtee_high_ree_lock);
+	__clear_bit(slot, &mtee_high_ree_used);
+	spin_unlock(&mtee_high_ree_lock);
+	up(&mtee_high_ree_free);
+}
+
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			   struct tz_call_buf *buf, const struct mtee_smc_alias *alias)
 {
@@ -463,6 +551,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	struct mtee_mem_bounce mem_bounce[4] = {};
 	void *original_mem[4] = {};
 	bool converted_mem[4] = {};
+	unsigned int high_slot = 0;
+	bool high_held = false;
 	struct mtee_smc_alias borrowed_alias = {};
 	u32 result;
 	struct arm_smccc_res res;
@@ -471,6 +561,10 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	unsigned long param_address = mtee_smc_address(buf->param);
 	unsigned long ree_address = mtee_smc_address(buf->ree);
 
+	if (high_ree && !legacy_params_only)
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
+	if (high_ree && mtee_high_ree_setup())
+		return TZ_RESULT_ERROR_NOT_SUPPORTED;
 	if (stack_mem_payloads && !legacy_params_only)
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (legacy_params_only && (!legacy_stack_va || !map_legacy_stack))
@@ -580,6 +674,16 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 					TZ_RESULT_ERROR_NOT_SUPPORTED;
 		}
 	}
+	if (high_ree) {
+		/* Nothing can fail from here on: the slot is always returned. */
+		ree_buffer = mtee_high_ree_get(&high_slot);
+		high_held = true;
+		memset(ree_buffer, 0, REE_SERVICE_BUFFER_SIZE);
+		ree_address = (unsigned long)(virt_to_phys(ree_buffer) + MTEE_LEGACY_VA_OFFSET);
+		if (trace_smc)
+			pr_info("mtee-high-ree: handle=%x op=%x slot=%u ree=%lx\n",
+				handle, op, high_slot, ree_address);
+	}
 	if (trace_smc)
 		pr_info("mtee-smc: handle=%x op=%x param=%lx ree=%lx offset=%lx vmalloc=%u\n",
 			handle, op, param_address, ree_address, tee_va_offset, vmalloc_buffers);
@@ -633,6 +737,8 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		memcpy(buf->param, param_stack, sizeof(param_stack));
 	if (map_legacy_stack)
 		mtee_alias_free(&borrowed_alias);
+	if (high_held)
+		mtee_high_ree_put(high_slot);
 	return result;
 }
 
