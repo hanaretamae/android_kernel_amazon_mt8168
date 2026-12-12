@@ -14,6 +14,7 @@
 
 #include <linux/module.h>
 #include <linux/arm-smccc.h>
+#include <linux/irqflags.h>
 #include <linux/io.h>
 #include <linux/types.h>
 #include <linux/mm.h>
@@ -113,6 +114,41 @@ static bool physical_buffers;
 module_param(physical_buffers, bool, 0644);
 MODULE_PARM_DESC(physical_buffers, "Pass physical SMC buffers when no legacy offset is set");
 
+/* Diagnostic only for the untagged Cortex-A53 on onyx. Restore the
+ * original TCR before callbacks, interrupts or task scheduling can run.
+ */
+static bool disable_tbi1;
+module_param(disable_tbi1, bool, 0644);
+MODULE_PARM_DESC(disable_tbi1, "Diagnostic: clear TBI1 only during SMC on untagged onyx");
+
+static void mtee_smc(unsigned long a0, unsigned long a1, unsigned long a2,
+		     unsigned long a3, unsigned long a4, unsigned long a5,
+		     unsigned long a6, unsigned long a7, struct arm_smccc_res *res)
+{
+	unsigned long flags, saved_tcr, active_tcr;
+	static bool logged;
+
+	if (!disable_tbi1) {
+		arm_smccc_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
+		return;
+	}
+	local_irq_save(flags);
+	asm volatile("mrs %0, tcr_el1" : "=r"(saved_tcr));
+	active_tcr = saved_tcr & ~(1UL << 38);
+	asm volatile("msr tcr_el1, %0; isb" : : "r"(active_tcr) : "memory");
+	if (trace_smc && !logged) {
+		unsigned long observed_tcr;
+
+		asm volatile("mrs %0, tcr_el1" : "=r"(observed_tcr));
+		pr_info("mtee-smc: TCR override saved=%lx active=%lx\n",
+			saved_tcr, observed_tcr);
+		logged = true;
+	}
+	arm_smccc_smc(a0, a1, a2, a3, a4, a5, a6, a7, res);
+	asm volatile("msr tcr_el1, %0; isb" : : "r"(saved_tcr) : "memory");
+	local_irq_restore(flags);
+}
+
 static unsigned long mtee_smc_address(const void *buffer)
 {
 	if (!tee_va_offset && !physical_buffers)
@@ -132,7 +168,7 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	if (trace_smc)
 		pr_info("mtee-smc: handle=%x op=%x param=%lx ree=%lx offset=%lx\n",
 			handle, op, param_address, ree_address, tee_va_offset);
-	arm_smccc_smc(SMC_MTEE_SERVICE_CALL, handle, op, arg1,
+	mtee_smc(SMC_MTEE_SERVICE_CALL, handle, op, arg1,
 		      param_address, ree_address,
 		      0, 0, &res);
 	for (;;) {
@@ -150,7 +186,7 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		 * SMCCC wrapper reloads inputs immediately before SMC.
 		 */
 		reply = tz_ree_service(res.a2, (u8 *)buf->ree);
-		arm_smccc_smc(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
+		mtee_smc(SMC_MTEE_SERVICE_CALL, reply, res.a2, res.a3,
 			      param_address, ree_address, 0, 0, &res);
 		step++;
 	}
