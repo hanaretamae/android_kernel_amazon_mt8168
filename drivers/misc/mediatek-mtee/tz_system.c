@@ -485,9 +485,17 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			if (type != TZPT_MEM_INPUT && type != TZPT_MEM_OUTPUT &&
 			    type != TZPT_MEM_INOUT)
 				continue;
+			if (trace_smc)
+				pr_info("mtee-mem: handle=%x op=%x slot=%u va=%lx bytes=%u\n",
+					handle, op, i, (unsigned long)param_stack[i].mem.buffer,
+					param_stack[i].mem.size);
 			if (!mtee_diag_phys(param_stack[i].mem.buffer, &physical) ||
 			    physical < 0x40000000ULL || physical >= 0x100000000ULL)
 				return TZ_RESULT_ERROR_BAD_PARAMETERS;
+			if (trace_smc)
+				pr_info("mtee-mem: slot=%u pa=%llx stack_page=%llx\n",
+					i, (unsigned long long)physical,
+					(unsigned long long)stack_page);
 			if (map_legacy_stack && ((physical & PAGE_MASK) != stack_page ||
 			    param_stack[i].mem.size > PAGE_SIZE - offset_in_page(physical)))
 				return TZ_RESULT_ERROR_BAD_PARAMETERS;
