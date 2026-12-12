@@ -707,6 +707,66 @@ static void mtee_trace_ree_shadow(const char *when, unsigned int step,
 	}
 }
 
+/*
+ * Diagnostic: test 152 showed that with the native (vmapped) stack REE
+ * address, the TEE reads and writes the REE buffer at that address's
+ * legacy-formula PA, a different page. Serve REE services from that page:
+ * the TEE then sees the kernel's replies. The page must lie in the second
+ * memory-region of the mediatek,mtee node, reserved so that nothing else
+ * uses it.
+ */
+static bool shadow_ree;
+module_param(shadow_ree, bool, 0444);
+MODULE_PARM_DESC(shadow_ree, "Diagnostic: serve REE services from the legacy-formula PA of the native stack REE buffer");
+
+static DEFINE_MUTEX(mtee_shadow_setup_lock);
+static phys_addr_t mtee_shadow_base, mtee_shadow_size;
+
+static int mtee_shadow_setup(void)
+{
+	struct device_node *node, *region = NULL;
+	struct reserved_mem *rmem = NULL;
+	int ret = 0;
+
+	mutex_lock(&mtee_shadow_setup_lock);
+	if (mtee_shadow_size)
+		goto out;
+	node = of_find_compatible_node(NULL, NULL, "mediatek,mtee");
+	if (node)
+		region = of_parse_phandle(node, "memory-region", 1);
+	of_node_put(node);
+	if (region)
+		rmem = of_reserved_mem_lookup(region);
+	of_node_put(region);
+	if (!rmem || !PAGE_ALIGNED(rmem->base) || rmem->size < PAGE_SIZE ||
+	    rmem->base < 0x40000000ULL || rmem->base + rmem->size > MTEE_HIGH_REE_END_PA ||
+	    !pfn_valid(PHYS_PFN(rmem->base)) ||
+	    !pfn_valid(PHYS_PFN(rmem->base + rmem->size - 1))) {
+		pr_info("mtee-shadow-ree: no usable memory-region 1\n");
+		ret = -ENODEV;
+		goto out;
+	}
+	mtee_shadow_base = rmem->base;
+	mtee_shadow_size = rmem->size;
+	pr_info("mtee-shadow-ree: region pa=%llx size=%llx\n",
+		(unsigned long long)rmem->base, (unsigned long long)rmem->size);
+out:
+	mutex_unlock(&mtee_shadow_setup_lock);
+	return ret;
+}
+
+/* The kernel view of the TEE's REE buffer, or NULL outside the region. */
+static u64 *mtee_shadow_buffer(unsigned long ree_address)
+{
+	phys_addr_t physical;
+	const u8 *shadow = mtee_ree_shadow(ree_address, &physical);
+
+	if (!shadow || physical < mtee_shadow_base ||
+	    physical + REE_SERVICE_BUFFER_SIZE > mtee_shadow_base + mtee_shadow_size)
+		return NULL;
+	return (u64 *)shadow;
+}
+
 static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 			   struct tz_call_buf *buf, const struct mtee_smc_alias *alias)
 {
@@ -728,6 +788,10 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 	unsigned long param_address = mtee_smc_address(buf->param);
 	unsigned long ree_address = mtee_smc_address(buf->ree);
 
+	if (shadow_ree && (high_ree || !stack_ree || !legacy_params_only))
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
+	if (shadow_ree && mtee_shadow_setup())
+		return TZ_RESULT_ERROR_NOT_SUPPORTED;
 	if (alias_smc_stack && !high_ree)
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	if (high_ree && !legacy_params_only)
@@ -856,6 +920,17 @@ static u32 tz_service_call(u32 handle, u32 op, u32 arg1,
 		if (trace_smc)
 			pr_info("mtee-high-ree: handle=%x op=%x slot=%u ree=%lx sp=%lx\n",
 				handle, op, high_slot, ree_address, alias_sp);
+	}
+	if (shadow_ree) {
+		u64 *shadow = mtee_shadow_buffer(ree_address);
+
+		if (shadow) {
+			memset(shadow, 0, REE_SERVICE_BUFFER_SIZE);
+			ree_buffer = shadow;
+		}
+		if (trace_smc)
+			pr_info("mtee-shadow-ree: handle=%x op=%x ree=%lx used=%d\n",
+				handle, op, ree_address, shadow != NULL);
 	}
 	if (trace_smc)
 		pr_info("mtee-smc: handle=%x op=%x param=%lx ree=%lx offset=%lx vmalloc=%u\n",
