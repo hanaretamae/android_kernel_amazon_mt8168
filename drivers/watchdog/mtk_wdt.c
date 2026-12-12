@@ -28,6 +28,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/reset-controller.h>
+#include <linux/timekeeping.h>
 #include <linux/types.h>
 #include <linux/watchdog.h>
 #include <linux/interrupt.h>
@@ -69,6 +70,23 @@
 static bool nowayout = WATCHDOG_NOWAYOUT;
 static unsigned int timeout;
 
+/*
+ * Uptime in seconds after which the driver no longer reloads or stops the
+ * watchdog, whoever asks (0: no deadline). The hardware then resets the
+ * system within one timeout. For bring-up on boards where nothing else can
+ * reset a system that is hung, or whose userspace has lost the watchdog.
+ */
+static unsigned int deadline;
+module_param(deadline, uint, 0644);
+MODULE_PARM_DESC(deadline, "Uptime in seconds after which the watchdog is no longer fed or stopped (0: never)");
+
+static bool mtk_wdt_past_deadline(void)
+{
+	unsigned int d = READ_ONCE(deadline);
+
+	return d && ktime_get_boottime_seconds() >= d;
+}
+
 struct mtk_wdt_dev {
 	struct watchdog_device wdt_dev;
 	void __iomem *wdt_base;
@@ -77,6 +95,7 @@ struct mtk_wdt_dev {
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
+	bool keep_running;
 };
 
 struct mtk_wdt_data {
@@ -252,6 +271,9 @@ static int mtk_wdt_ping(struct watchdog_device *wdt_dev)
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
 	void __iomem *wdt_base = mtk_wdt->wdt_base;
 
+	if (mtk_wdt_past_deadline())
+		return 0;
+
 	iowrite32(WDT_RST_RELOAD, wdt_base + WDT_RST);
 
 	return 0;
@@ -303,6 +325,9 @@ static int mtk_wdt_stop(struct watchdog_device *wdt_dev)
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
 	void __iomem *wdt_base = mtk_wdt->wdt_base;
 	u32 reg;
+
+	if (READ_ONCE(deadline))
+		return -EBUSY;
 
 	reg = readl(wdt_base + WDT_MODE);
 	reg &= ~WDT_MODE_EN;
@@ -440,9 +465,13 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	watchdog_set_drvdata(&mtk_wdt->wdt_dev, mtk_wdt);
 
+	mtk_wdt->keep_running =
+		of_property_read_bool(dev->of_node, "mediatek,keep-running");
+
 	mtk_wdt_init(&mtk_wdt->wdt_dev);
 
-	watchdog_stop_on_reboot(&mtk_wdt->wdt_dev);
+	if (!mtk_wdt->keep_running)
+		watchdog_stop_on_reboot(&mtk_wdt->wdt_dev);
 	err = devm_watchdog_register_device(dev, &mtk_wdt->wdt_dev);
 	if (unlikely(err))
 		return err;
@@ -472,6 +501,9 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 static int mtk_wdt_suspend(struct device *dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
+
+	if (mtk_wdt->keep_running)
+		return 0;
 
 	if (watchdog_active(&mtk_wdt->wdt_dev))
 		mtk_wdt_stop(&mtk_wdt->wdt_dev);
