@@ -553,7 +553,7 @@ otherwise.
 kernel flags associated with the particular virtual memory area in two letter
 encoded manner. The codes are the following:
 
-    ==    =======================================
+    ==    =============================================================
     rd    readable
     wr    writeable
     ex    executable
@@ -592,13 +592,30 @@ encoded manner. The codes are the following:
     sl    sealed
     lf    lock on fault pages
     dp    always lazily freeable mapping
-    ==    =======================================
+    gu    maybe contains guard regions (if not set, definitely doesn't)
+    ==    =============================================================
 
 Note that there is no guarantee that every flag and associated mnemonic will
 be present in all further kernel releases. Things get changed, the flags may
 be vanished or the reverse -- new added. Interpretation of their meaning
 might change in future as well. So each consumer of these flags has to
 follow each specific kernel version for the exact semantic.
+
+The page tables of a page table sharing area ("sp") are shared with other
+processes, so their entries also reflect the accesses of those processes.
+Unless the process that opened the file has CAP_SYS_ADMIN or CAP_SYS_PTRACE in
+the initial user namespace, owns the mapped file or could open it for writing,
+smaps, smaps_rollup, numa_maps and pagemap (including PAGEMAP_SCAN) report no
+resident pages for such an area. For readers with those permissions, smaps
+counts each page of such an area as shared by the processes whose page tables
+map it, and splits its Pss among them. pagemap and /proc/kpagecount still count
+the shared page table as a single mapping.
+
+Unless the caller has the same permissions, move_pages(2) reports the pages of
+such an area as not present, and mbind(2) and migrate_pages(2) skip walking the
+page tables of such an area. clear_refs leaves such an area alone. The RSS
+counters in status, statm and stat do not include pages mapped through such an
+area.
 
 This file is only present if the CONFIG_MMU kernel configuration option is
 enabled.

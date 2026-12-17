@@ -3,12 +3,14 @@
 Kernel for LineageOS 24 on `onyx` (MediaTek MT8168). This branch is
 android17-6.18 (`33175eca42d7`, imported as one commit without its history),
 followed by one commit per onyx change, the device tree, and this directory.
+Later commits move the base to a newer android17-6.18 with the same onyx
+changes on top: now `24766e06c83f` (6.18.39).
 
 ## Contents
 
 - `configs/`: config fragments, merged in this order on top of arm64
   `defconfig` with only `ARCH_MEDIATEK`: `bringup`, `trim`, `android`,
-  `vcodec`, `camera`, `netd`. The release is fixed at `6.18.33-onyx`.
+  `vcodec`, `camera`, `netd`. The release is `6.18.39-onyx`.
 - `build.sh`: builds the Image, the modules and the device tree.
 - `kernel-shell.nix`: the build environment (`nix-shell onyx/kernel-shell.nix`).
 - `make-kernel-blob.sh`, `shim/shim.S`: the kernel blob of the boot image.
